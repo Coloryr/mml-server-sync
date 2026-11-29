@@ -43,7 +43,8 @@ public final class Runner {
                 return 0;
             }
             ui = adopt(progress, options);
-            if (options.manifest == null || options.manifest.trim().isEmpty()) {
+            // 清单地址可以来自 --source 或源列表文件，--manifest 只是最后一级默认源
+            if (!Sources.configured(options)) {
                 throw new UsageException(Text.of(Msg.MISSING_MANIFEST_URL_OR_FILE));
             }
             if (options.gameDir == null) {
@@ -211,6 +212,8 @@ public final class Runner {
 
     private static Options parse(String[] args) throws UsageException {
         Options options = new Options();
+        // 显式来源先灌进来：-D 优先于环境变量，命令行里的 --source 排在它们前面
+        addSources(options.sources, sourcesFromEnvironment());
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
             if ("--help".equals(arg) || "-h".equals(arg)) {
@@ -246,6 +249,14 @@ public final class Runner {
                 options.update = false;
             } else if ("--update".equals(arg)) {
                 options.update = true;
+            } else if ("--no-sources-file".equals(arg)) {
+                options.noSourcesFile = true;
+            } else if (arg.startsWith("--source=")) {
+                addSources(options.sources, arg.substring("--source=".length()));
+            } else if (arg.startsWith("--sources-file=")) {
+                options.sourcesFile = Paths.get(arg.substring("--sources-file=".length()));
+            } else if (arg.startsWith("--source-timeout=")) {
+                options.sourceTimeoutMs = sourceTimeoutOf(arg.substring("--source-timeout=".length()));
             } else if (arg.startsWith("--update-index=")) {
                 options.updateIndex = arg.substring("--update-index=".length());
             } else if (arg.startsWith("--skip=")) {
@@ -280,6 +291,12 @@ public final class Runner {
                 options.logFile = Paths.get(value(args, ++i, arg));
             } else if ("--threads".equals(arg)) {
                 options.threads = threadsOf(value(args, ++i, arg));
+            } else if ("--source".equals(arg)) {
+                addSources(options.sources, value(args, ++i, arg));
+            } else if ("--sources-file".equals(arg)) {
+                options.sourcesFile = Paths.get(value(args, ++i, arg));
+            } else if ("--source-timeout".equals(arg)) {
+                options.sourceTimeoutMs = sourceTimeoutOf(value(args, ++i, arg));
             } else if ("--update-index".equals(arg)) {
                 options.updateIndex = value(args, ++i, arg);
             } else if ("--skip".equals(arg)) {
@@ -309,6 +326,39 @@ public final class Runner {
             if (!path.isEmpty()) {
                 target.add(path);
             }
+        }
+    }
+
+    /** JVM 属性优先、其次环境变量的候选源；都没有时返回空串 */
+    private static String sourcesFromEnvironment() {
+        String property = System.getProperty("mml.serverSync.sources", "").trim();
+        if (!property.isEmpty()) {
+            return property;
+        }
+        String env = System.getenv("MML_SERVER_SYNC_SOURCES");
+        return env == null ? "" : env.trim();
+    }
+
+    /** 解析逗号或分号分隔的 `--source` 值，追加到候选源列表 */
+    private static void addSources(java.util.List<String> target, String value) {
+        for (String part : (value == null ? "" : value).split("[,;]")) {
+            String url = part.trim();
+            if (!url.isEmpty()) {
+                target.add(url);
+            }
+        }
+    }
+
+    /** 解析清单获取超时，单位秒，最小 1 秒 */
+    private static long sourceTimeoutOf(String value) throws UsageException {
+        try {
+            long seconds = Long.parseLong(value.trim());
+            if (seconds < 1) {
+                throw new UsageException(Text.of(Msg.SOURCE_TIMEOUT_NEEDS_A_NUMBER, value));
+            }
+            return seconds * 1000L;
+        } catch (NumberFormatException e) {
+            throw new UsageException(Text.of(Msg.SOURCE_TIMEOUT_NEEDS_A_NUMBER, value));
         }
     }
 
@@ -383,6 +433,10 @@ public final class Runner {
         System.out.println(Text.of(Msg.NO_ASK_DO_NOT_ASK_ABOUT_OPTIONAL_MODS_UPDATE_ALL));
         System.out.println(Text.of(Msg.NO_UPDATE_DO_NOT_CHECK_FOR_SELF_UPDATES));
         System.out.println(Text.of(Msg.UPDATE_INDEX_SELF_UPDATE_INDEX_URL_DEFAULT));
+        System.out.println(Text.of(Msg.SOURCE_MANIFEST_SOURCE_URL_REPEATABLE_OR_COMMA_SEPARATED));
+        System.out.println(Text.of(Msg.SOURCES_FILE_SOURCE_LIST_FILE_DEFAULT_JAR_DIRECTORY_MML_SERVER_SYNC_SOURCES_TXT));
+        System.out.println(Text.of(Msg.NO_SOURCES_FILE_DO_NOT_READ_THE_SOURCE_LIST_FILE));
+        System.out.println(Text.of(Msg.SOURCE_TIMEOUT_TIMEOUT_SECONDS_FOR_FETCHING_A_MANIFEST_DEFAULT_20));
         System.out.println(Text.of(Msg.QUIET_LESS_OUTPUT));
         System.out.println(Text.of(Msg.VERSION_SHOW_VERSION));
         System.out.println(Text.of(Msg.HELP_H_SHOW_HELP));
@@ -398,6 +452,7 @@ public final class Runner {
         System.out.println(Text.of(Msg.CURSEFORGE_ENTRIES_WITHOUT_A_URL_FALL_BACK_TO_THE_CDN_MODRINTH_USES_ITS_PUBLIC_API));
         System.out.println(Text.of(Msg.ONLY_ZIP_CONFIG_PACKS_ARE_SUPPORTED_THE_GENERATOR_EMITS_ZIP_FOR_ARCHIVES_BASE));
         System.out.println(Text.of(Msg.UPDATE_INDEX_FILE_NOTE));
+        System.out.println(Text.of(Msg.SOURCES_FILE_NOTE));
         System.out.println(Text.of(Msg.MANAGED_FILES_DROPPED_FROM_THE_NEW_MANIFEST_ARE_REMOVED_FILES_OUTSIDE_IT_ARE_UNTOUCHED));
         System.out.println(Text.of(Msg.LANGUAGE_NOTE));
         System.out.println(Text.of(Msg.UI_SCALE_NOTE));

@@ -96,6 +96,16 @@ public final class Agent {
             args.add("--update-index");
             args.add(index);
         }
+        String sources = sources();
+        if (!sources.isEmpty()) {
+            args.add("--source");
+            args.add(sources);
+        }
+        String sourceTimeout = sourceTimeout();
+        if (!sourceTimeout.isEmpty()) {
+            args.add("--source-timeout");
+            args.add(sourceTimeout);
+        }
         return args.toArray(new String[0]);
     }
 
@@ -167,6 +177,26 @@ public final class Agent {
             return property;
         }
         String env = System.getenv("MML_SERVER_SYNC_INDEX");
+        return env == null ? "" : env.trim();
+    }
+
+    /** 追加的候选清单源；JVM 属性优先，其次环境变量，逗号或分号分隔 */
+    private static String sources() {
+        String property = System.getProperty("mml.serverSync.sources", "").trim();
+        if (!property.isEmpty()) {
+            return property;
+        }
+        String env = System.getenv("MML_SERVER_SYNC_SOURCES");
+        return env == null ? "" : env.trim();
+    }
+
+    /** 清单获取超时，单位秒；JVM 属性优先，其次环境变量，空串表示用默认值 */
+    private static String sourceTimeout() {
+        String property = System.getProperty("mml.serverSync.sourceTimeout", "").trim();
+        if (!property.isEmpty()) {
+            return property;
+        }
+        String env = System.getenv("MML_SERVER_SYNC_SOURCE_TIMEOUT");
         return env == null ? "" : env.trim();
     }
 

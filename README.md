@@ -4,7 +4,7 @@ MML 服务器实例的独立更新器：读取 MML 生成的 `server.json`，在
 基础文件同步到 **游戏目录**。供 PCL2 / HMCL / Prism / MultiMC 等非 MML 启动器使用，
 不兼容 HMCL `server-manifest.json` 或其他清单格式。
 
-当前版本 **1.9.0**，更新记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.10.0**，更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 特性
 
@@ -13,6 +13,8 @@ MML 服务器实例的独立更新器：读取 MML 生成的 `server.json`，在
 - 清单默认 gzip 传输（8 MB → 约 1 MB），每秒一条进度，随时可以暂停 / 取消。
 - 自选模组选择制：勾选装成启用，不勾装成 `.disabled`，选择记在状态文件里。
 - 配置压缩包与基础包自动解压；清单里移除的旧文件按规则清理。
+- 清单源可覆盖：jar 同目录放 `mml-server-sync-sources.txt` 即可改掉启动器里的地址，
+  也可以配多个源，某个源不通时自动换下一个（含超时）。
 - 自更新：jar 同目录放 `index.json`，下次启动自动使用新版本。
 - 界面中英双语，按系统语言自动切换。
 

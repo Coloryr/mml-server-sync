@@ -13,6 +13,32 @@
 指纹只比**字节**：清单内容改过就要重下一次。`--force` 不看指纹。
 比对对象是**解压后**的清单字节，也就是 `last-manifest.json` 里存的原文。
 
+## 清单源与切换
+
+清单地址有三层来源，前面的优先：
+
+1. `--source`、`-Dmml.serverSync.sources`、`MML_SERVER_SYNC_SOURCES`（可重复 / 逗号分隔）；
+2. 源列表文件 `mml-server-sync-sources.txt`，查找位置与自更新索引相同
+   （原始 jar 同目录 → 当前 jar 同目录 → 当前工作目录）；一行一个地址，`#` 开头为注释，
+   **多行全部生效**（与自更新索引只认第一条不同）；
+3. `--manifest` 或 javaagent 参数里的地址，作为最后的默认源。
+
+按顺序逐个尝试，第一个取得到的源胜出；全部失败才按「清单拉取失败」处理
+（Agent 模式记一行日志并跳过本次同步）。`--source-timeout` 只约束**清单获取**的
+连接与单次读超时（默认 20 秒，下限 1 秒），文件下载仍按各自的读超时走，慢速发布服务器不会被误判。
+
+切源时这三项跟着胜出的源走，不会串到别的源：
+
+- **相对地址**：清单里没写全的 `Url` 按胜出源的地址补全，本轮所有文件都从该源的目录取；
+- **清单指纹**：`server.json.sha1` 与本地 `last-manifest.json` 比的是同一个源的字节；
+- **本地副本的基址**：状态目录的 `last-manifest-source.txt` 记着上一轮胜出的源，
+  解析本地清单的相对地址时用它，不按本轮源解析 —— 两个源的目录结构未必相同，
+  按本轮源解析会把整包文件都判成已变更。
+
+失败的源记在 `failed-sources.txt`（同样是状态目录）。30 分钟内再启动时，
+它在候选里降到末尾，免得每次都先在一个不通的源上白等一轮超时；源修好后命中一次就清掉记录，
+下次又按配置顺序从它开始。只降级、不提升：配置顺序仍是主要依据。
+
 ## 版本
 
 清单的 `PackVersion` 与上次状态相同 → 直接跳过（`--force` 可强制）。
@@ -106,11 +132,13 @@ MML 的 `server_instance_ids.json`、`server.json`、`game.json`、`icon.png` �
 默认状态目录 `<game-dir>/.mml-server-sync`：
 
 ```text
-last-manifest.json    上次同步的清单原文（指纹比对、旧清单读取）
-optional-state.txt    自选模组的选择记录
-optional-prompt.txt   自选模组「每次启动弹窗」开关（suppress=1）
-mml-server-sync.log   同步日志
-tmp/                  配置包 / 基础包的下载中转
+last-manifest.json        上次同步的清单原文（指纹比对、旧清单读取）
+optional-state.txt        自选模组的选择记录
+optional-prompt.txt       自选模组「每次启动弹窗」开关（suppress=1）
+last-manifest-source.txt  上一轮胜出的清单源，解析本地副本相对地址时用
+failed-sources.txt        最近失败的清单源与时间戳，用于把失败源降到候选末尾
+mml-server-sync.log       同步日志
+tmp/                      配置包 / 基础包的下载中转
 ```
 
 第一次运行时如果状态不存在，会尝试用实例根目录的 `server.json` 作为旧清单；之后只读写

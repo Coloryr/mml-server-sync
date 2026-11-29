@@ -112,6 +112,10 @@ enum Msg {
     NO_ASK_DO_NOT_ASK_ABOUT_OPTIONAL_MODS_UPDATE_ALL("  --no-ask            不弹可选模组勾选窗，全部更新", "  --no-ask            Do not ask about optional mods; update all"),
     NO_UPDATE_DO_NOT_CHECK_FOR_SELF_UPDATES("  --no-update         不检查自更新", "  --no-update         Do not check for self-updates"),
     UPDATE_INDEX_SELF_UPDATE_INDEX_URL_DEFAULT("  --update-index      自更新索引地址；默认读同目录 mml-server-sync-index.txt，没有才用 GitHub Release", "  --update-index      Self-update index URL; defaults to mml-server-sync-index.txt next to the jar, then GitHub Release"),
+    SOURCE_MANIFEST_SOURCE_URL_REPEATABLE_OR_COMMA_SEPARATED("  --source            追加一个清单源地址，可重复或逗号分隔；越靠前越优先", "  --source            Add a manifest source URL; repeatable or comma-separated, earlier wins"),
+    SOURCES_FILE_SOURCE_LIST_FILE_DEFAULT_JAR_DIRECTORY_MML_SERVER_SYNC_SOURCES_TXT("  --sources-file      源列表文件；默认读同目录 mml-server-sync-sources.txt", "  --sources-file      Source list file; defaults to mml-server-sync-sources.txt next to the jar"),
+    NO_SOURCES_FILE_DO_NOT_READ_THE_SOURCE_LIST_FILE("  --no-sources-file   不读源列表文件，只用 --source 与 --manifest", "  --no-sources-file   Do not read the source list file; use only --source and --manifest"),
+    SOURCE_TIMEOUT_TIMEOUT_SECONDS_FOR_FETCHING_A_MANIFEST_DEFAULT_20("  --source-timeout    清单获取的连接与单次读超时，秒；默认 20", "  --source-timeout    Connect and single-read timeout for manifests, seconds; default 20"),
     QUIET_LESS_OUTPUT("  --quiet             少输出", "  --quiet             Less output"),
     VERSION_SHOW_VERSION("  --version           显示版本", "  --version           Show version"),
     HELP_H_SHOW_HELP("  --help, -h          显示帮助", "  --help, -h          Show help"),
@@ -272,7 +276,21 @@ enum Msg {
     UI_SCALE_NOTE("  - 界面缩放：-Dmml.serverSync.uiScale=2.5 / MML_SERVER_SYNC_UI_SCALE / --ui-scale=；移动启动器自动按固定倍数放大。", "  - UI scale: -Dmml.serverSync.uiScale=2.5 / MML_SERVER_SYNC_UI_SCALE / --ui-scale=; mobile launchers are scaled automatically."),
     UPDATE_INDEX_FROM_FILE("自更新索引取自配置文件 %s: %s", "Self-update index from config file %s: %s"),
     UPDATE_INDEX_DEFAULT_USED("没有指定索引且没有配置文件，使用默认 %s", "No index given and no config file; using default %s"),
-    UPDATE_INDEX_FILE_UNREADABLE("自更新索引配置文件读不了，按未配置处理: %s (%s)", "Cannot read the self-update index config, treating it as unset: %s (%s)");
+    UPDATE_INDEX_FILE_UNREADABLE("自更新索引配置文件读不了，按未配置处理: %s (%s)", "Cannot read the self-update index config, treating it as unset: %s (%s)"),
+    SOURCES_FILE_NOTE("  - 清单源：--source > 同目录 mml-server-sync-sources.txt（一行一个地址，全部生效）> javaagent 参数里的地址。",
+            "  - Manifest sources: --source > mml-server-sync-sources.txt next to the jar (one per line, all used) > the URL in the javaagent argument."),
+    SOURCES_FILE_LOADED("清单源列表取自 %s，共 %s 条", "Manifest source list from %s: %s entries"),
+    SOURCES_FILE_UNREADABLE("清单源列表读不了，按未配置处理: %s (%s)", "Cannot read the manifest source list, treating it as unset: %s (%s)"),
+    SOURCES_LAST_SOURCE_UNWRITABLE("上一轮清单源记录写不了，不影响本轮同步: %s (%s)", "Cannot record the last used manifest source; this sync is unaffected: %s (%s)"),
+    NO_MANIFEST_SOURCE_CONFIGURED("没有配置任何清单源；用 --manifest、--source 或 mml-server-sync-sources.txt 指定一个",
+            "No manifest source configured; use --manifest, --source or mml-server-sync-sources.txt"),
+    SOURCE_TRYING("正在尝试清单源 %s/%s: %s", "Trying manifest source %s/%s: %s"),
+    SOURCE_FAILED_TRYING_NEXT("清单源不可用，切换下一个: %s (%s)", "Manifest source unavailable, trying the next one: %s (%s)"),
+    SOURCE_URL_INVALID("清单源地址无效，跳过: %s (%s)", "Manifest source URL is invalid, skipping it: %s (%s)"),
+    SOURCE_SELECTED("本轮使用清单源 %s", "Using manifest source %s"),
+    SOURCE_DEMOTED("清单源 %s 上次失败（%s 秒前），本轮排到候选末尾", "Manifest source %s failed %s seconds ago; trying it last this round"),
+    SOURCES_FAILURE_RECORD_UNWRITABLE("清单源失败记录写不了，不影响本轮同步: %s (%s)", "Cannot record failed manifest sources; this sync is unaffected: %s (%s)"),
+    SOURCE_TIMEOUT_NEEDS_A_NUMBER("--source-timeout 需要整数秒: %s", "--source-timeout needs a whole number of seconds: %s");
 
     private final String zh;
     private final String en;

@@ -219,7 +219,7 @@ final class Updater {
      *
      * 待查目录列表
      */
-    private static List<Path> configDirs() {
+    static List<Path> configDirs() {
         List<Path> out = new ArrayList<>();
         try {
             Path original = originalJarPath();

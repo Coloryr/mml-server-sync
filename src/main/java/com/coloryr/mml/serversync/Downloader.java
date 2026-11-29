@@ -26,10 +26,18 @@ final class Downloader {
     private static final long REPORT_INTERVAL = 1_000_000_000L;
     /** 单个文件最多尝试次数：Connection reset 这类瞬时错误重试往往就好 */
     private static final int DOWNLOAD_ATTEMPTS = 3;
+    /** 连接超时，清单与文件下载共用的默认值 */
+    static final long CONNECT_TIMEOUT = 20000L;
+    /** 单次读超时，文件下载用的默认值 */
+    static final long READ_TIMEOUT = 120000L;
 
     private final String apiKey;
     private final boolean quiet;
     private final Map<String, String> resolved = new ConcurrentHashMap<>();
+    /** 清单获取的连接超时；文件下载仍用 {@link #CONNECT_TIMEOUT} */
+    private long manifestConnectMs = CONNECT_TIMEOUT;
+    /** 清单获取的单次读超时；文件下载仍用 {@link #READ_TIMEOUT} */
+    private long manifestReadMs = READ_TIMEOUT;
 
     Downloader(String apiKey, boolean quiet) {
         this.apiKey = apiKey == null ? "" : apiKey.trim();
@@ -282,6 +290,21 @@ final class Downloader {
      * - `headers`: 附加请求头，可为 null
      * - `listener`: 下载进度回调，可为 null；约每秒一次
      */
+    /**
+     * 设置清单获取的超时。
+     *
+     * 只影响清单与清单指纹这类小 JSON，文件下载仍用 {@link #CONNECT_TIMEOUT} 与
+     * {@link #READ_TIMEOUT}：慢速发布服务器上大文件本来就该给足时间，清单则可以更快
+     * 判定失败并切到下一个源。两者都不设总时限，只限单次操作。
+     *
+     * - `connectMs`: 连接超时，小于 1000 毫秒按 1000 处理
+     * - `readMs`: 单次读超时，小于 1000 毫秒按 1000 处理
+     */
+    void manifestTimeout(long connectMs, long readMs) {
+        this.manifestConnectMs = Math.max(1000L, connectMs);
+        this.manifestReadMs = Math.max(1000L, readMs);
+    }
+
     byte[] fetch(String url, Map<String, String> headers, FetchListener listener) throws IOException {
         if (!quiet) {
             Log.info(Text.of(Msg.FETCHING_JSON_2) + url);
@@ -314,13 +337,13 @@ final class Downloader {
         long started = System.nanoTime();
         byte[] data;
         try {
-            data = readBody(url, safe, listener, verbose, true);
+            data = readBody(url, safe, listener, verbose, true, manifestConnectMs, manifestReadMs);
         } catch (ZipException e) {
             // 头里写了 gzip、内容却不是：按未压缩再取一次
             if (verbose) {
                 Log.info(Text.of(Msg.GZIP_BODY_INVALID_RETRYING_WITHOUT_COMPRESSION, url));
             }
-            data = readBody(url, safe, listener, verbose, false);
+            data = readBody(url, safe, listener, verbose, false, manifestConnectMs, manifestReadMs);
         }
         if (verbose) {
             Log.info(Text.of(Msg.DOWNLOADER_JSON_FETCHED, data.length, seconds(started), url));
@@ -330,9 +353,10 @@ final class Downloader {
 
     /** 打开连接并把响应体整段读进来；`gzip` 决定要不要请求压缩传输 */
     private static byte[] readBody(String url, Map<String, String> headers,
-                                   FetchListener listener, boolean verbose, boolean gzip)
+                                   FetchListener listener, boolean verbose, boolean gzip,
+                                   long connectMs, long readMs)
             throws IOException {
-        URLConnection connection = open(url, headers, gzip);
+        URLConnection connection = open(url, headers, gzip, connectMs, readMs);
         long transferTotal = connection.getContentLengthLong();
         boolean compressed = isGzip(connection.getContentEncoding());
         if (verbose && transferTotal > 0) {
@@ -397,6 +421,21 @@ final class Downloader {
 
     private static URLConnection open(String text, Map<String, String> headers, boolean gzip)
             throws IOException {
+        return open(text, headers, gzip, CONNECT_TIMEOUT, READ_TIMEOUT);
+    }
+
+    /**
+     * 打开连接，超时由调用方给定。
+     *
+     * - `text`: 地址
+     * - `headers`: 附加请求头
+     * - `gzip`: 是否请求压缩传输
+     * - `connectMs`: 连接超时
+     * - `readMs`: 单次读超时
+     */
+    private static URLConnection open(String text, Map<String, String> headers, boolean gzip,
+                                      long connectMs, long readMs)
+            throws IOException {
         URL url;
         try {
             url = new URL(text);
@@ -404,9 +443,9 @@ final class Downloader {
             throw new IOException(Text.of(Msg.INVALID_DOWNLOAD_URL) + text, e);
         }
         URLConnection connection = url.openConnection();
-        connection.setConnectTimeout(20000);
+        connection.setConnectTimeout((int) Math.min(Integer.MAX_VALUE, Math.max(1000L, connectMs)));
         // 单次 read 的上限；只要一直有字节进来就不会触发，慢速线路靠上面的进度日志看动静
-        connection.setReadTimeout(120000);
+        connection.setReadTimeout((int) Math.min(Integer.MAX_VALUE, Math.max(1000L, readMs)));
         if (gzip) {
             connection.setRequestProperty("Accept-Encoding", "gzip");
         }

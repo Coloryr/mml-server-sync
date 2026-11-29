@@ -49,6 +49,8 @@ javaagent 提供，而它排在同步 agent 之后，premain 里初始化 Swing 
 | `mml.serverSync.skip` | `MML_SERVER_SYNC_SKIP` | 逗号分隔的清单路径，按「未勾选」处理 |
 | `mml.serverSync.update` | `MML_SERVER_SYNC_NO_UPDATE` | 自更新开关 |
 | `mml.serverSync.updateIndex` | `MML_SERVER_SYNC_INDEX` | 自更新索引地址 |
+| `mml.serverSync.sources` | `MML_SERVER_SYNC_SOURCES` | 追加的清单源，逗号或分号分隔，越靠前越优先 |
+| `mml.serverSync.sourceTimeout` | `MML_SERVER_SYNC_SOURCE_TIMEOUT` | 清单获取的连接与单次读超时，秒；默认 20 |
 | `mml.serverSync.lang` | `MML_SERVER_SYNC_LANG` | 界面语言：`zh` / `en` |
 | — | `MML_SKIP` | 跳过 MML 启动器识别（强制走同步，用于在 MML 下测试） |
 | — | `CURSEFORGE_API_KEY` | CurseForge API Key |

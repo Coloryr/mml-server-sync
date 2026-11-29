@@ -44,6 +44,10 @@ java -jar mml-server-sync.jar -m ./server.json -g ./Instance/game --base-dir ./I
 | `--no-ask` | 不弹自选模组勾选窗（无记录时按禁用安装） |
 | `--no-update` / `--update` | 关 / 开自更新（默认开） |
 | `--update-index` | 自更新索引地址；默认项目主页的 `index.json` |
+| `--source` | 追加一个清单源地址，可重复或逗号分隔；越靠前越优先 |
+| `--sources-file` | 源列表文件；默认读 jar 同目录的 `mml-server-sync-sources.txt` |
+| `--no-sources-file` | 不读源列表文件，只用 `--source` 与 `--manifest` |
+| `--source-timeout` | 清单获取的连接与单次读超时，秒；默认 20 |
 | `--curseforge-api-key` | CurseForge API Key；缺省读环境变量 `CURSEFORGE_API_KEY` |
 | `--version` | 显示版本 |
 | `--help, -h` | 显示帮助 |
@@ -82,6 +86,30 @@ Linux / macOS：
 ```bash
 java -jar mml-server-sync.jar -m "https://example.com/server.json" -g ".minecraft" || exit 1
 ```
+
+## 示例：用本地文件覆盖启动器里的源
+
+启动器在 JvmArgs 里写死了 javaagent 的清单地址，想临时换到另一台服务器时不改启动器配置：
+
+```text
+# <jar 同目录>/mml-server-sync-sources.txt，一行一个地址，全部生效
+# 越靠前越优先，某个源不通就自动换下一个
+https://mirror-a.example.com/desktop/server.json
+https://mirror-b.example.com/desktop/server.json
+```
+
+命令行临时指定（优先级最高，且不读源列表文件）：
+
+```text
+--source=https://mirror.example.com/server.json
+--sources-file=D:\mirror\sources.txt
+--source-timeout=8
+--no-sources-file
+```
+
+优先级：`--source` / `-Dmml.serverSync.sources` / `MML_SERVER_SYNC_SOURCES` >
+源列表文件 > 启动器里的地址（`--manifest` 或 javaagent 参数）。
+清单里的相对地址按**胜出的那个源**解析，所以整包换域名后不需要另配。
 
 ## 跳过部分自选模组
 

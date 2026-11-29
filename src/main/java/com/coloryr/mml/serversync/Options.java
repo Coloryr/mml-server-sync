@@ -29,6 +29,14 @@ final class Options {
     boolean update = true;
     /** 自更新索引地址；空串表示用 {@link Updater#DEFAULT_INDEX} */
     String updateIndex = "";
+    /** 显式候选清单源，顺序即优先级；--source、JVM 属性与环境变量都汇总到这里 */
+    final java.util.List<String> sources = new java.util.ArrayList<>();
+    /** --sources-file 指定的源列表文件；null 表示按默认目录查找 {@link Sources#FILE_NAME} */
+    Path sourcesFile;
+    /** --no-sources-file：跳过源列表文件，只用显式源与 javaagent 参数 */
+    boolean noSourcesFile;
+    /** 清单获取的连接与单次读超时，毫秒；只作用于清单，文件下载仍用固定值 */
+    long sourceTimeoutMs = 20000L;
     /** 这次强制跳过的可选模组，清单里的相对路径，`/` 分隔 */
     final java.util.List<String> skip = new java.util.ArrayList<>();
     /** --skip-file 指定的文件；null 表示没给 */

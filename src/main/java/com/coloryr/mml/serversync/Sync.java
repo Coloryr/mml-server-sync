@@ -71,6 +71,8 @@ final class Sync {
     private int skippedCount;
     /** 本轮删除的文件数（含禁用变体） */
     private int removedCount;
+    /** 本轮清单实际来自哪个源；解析本地副本的相对地址与写源记录都用它 */
+    private String activeManifestUrl = "";
 
     Sync(Options options, Progress ui) {
         this.options = options;
@@ -116,25 +118,28 @@ final class Sync {
         String manifestUrl;
         byte[] data;
         Manifest current;
+        // 多源：清单及其相对地址都跟着胜出的源走，免得跨源拼出半套地址
+        downloader.manifestTimeout(options.sourceTimeoutMs, options.sourceTimeoutMs);
         // 「以后不再显示」的标记先读：两条不下载任何文件的提前返回也要按它决定弹不弹
         promptSuppressed = OptionalState.promptSuppressed(options.stateDir);
         try {
-            manifestUrl = toUrl(options.manifest);
-            ui.stage(Text.of(Msg.FETCHING_MANIFEST_FINGERPRINT));
-            // 先比清单指纹：发布目录里有 server.json.sha1 且没变时，整份清单都不用下
-            if (!options.force && manifestUnchanged(manifestUrl)) {
+            List<String> candidates = Sources.resolve(options);
+            if (candidates.isEmpty()) {
+                throw new IOException(Text.of(Msg.NO_MANIFEST_SOURCE_CONFIGURED));
+            }
+            ManifestHit hit = acquireManifest(candidates);
+            manifestUrl = hit.url;
+            // 通了就清掉它的失败记录，下一轮又按配置顺序从它开始试
+            Sources.reachable(options, manifestUrl);
+            if (hit.unchanged) {
                 String summary = Text.of(Msg.MANIFEST_UNCHANGED_SKIPPING_SYNC);
                 // 指纹一致说明本地副本与远端字节相同，弹窗直接拿本地的组装，不重下整份清单
                 String prompted = promptFromLocalManifest(manifestUrl);
                 return prompted == null ? summary : prompted;
             }
-            ui.stage(Text.of(Msg.DOWNLOADING_MANIFEST));
-            // 清单可能要下几十秒：进度条转不确定状态，接收进度回传到窗口
-            ui.total(0);
-            data = downloader.fetch(manifestUrl, null, (done, total) -> ui.step(0, total > 0
-                    ? Text.of(Msg.MANIFEST_PROGRESS_TOTAL, mb(done), mb(total))
-                    : Text.of(Msg.MANIFEST_PROGRESS, mb(done))));
-            current = Manifest.parse(data);
+            data = hit.data;
+            // 相对地址一律按胜出的源解析：切源之后资源目录未必与默认源一致
+            current = hit.manifest;
             current.resolveUrls(manifestUrl);
         } catch (IOException e) {
             // 清单没拉到等于一个文件都没动：游戏模式只记日志，别让服务器掉线锁死启动
@@ -302,6 +307,8 @@ final class Sync {
 
         ui.stage(Text.of(Msg.SAVING_STATE));
         saveState(data);
+        // 记下这份清单来自哪个源：下一轮解析本地副本的相对地址要用同一基址
+        rememberManifestSource(activeManifestUrl);
         OptionalState.save(options.stateDir, OptionalState.entries(selections, hashesOf(current)));
         // 收尾计数：玩家反馈「没下载某个模组」时，看这四类计数就能判断走了哪条路径
         info(Text.of(Msg.SYNC_SUMMARY, renamedCount, files.size() + archiveCount + (needBase ? 1 : 0),
@@ -790,20 +797,51 @@ final class Sync {
      *
      * 远端指纹与本地清单一致时返回 true
      */
-    private boolean manifestUnchanged(String manifestUrl) {
-        if (manifestUrl == null || manifestUrl.isEmpty()) {
-            return false;
+    private ManifestHit acquireManifest(List<String> candidates) throws IOException {
+        IOException failure = null;
+        int total = candidates.size();
+        int index = 0;
+        for (String candidate : candidates) {
+            index++;
+            String url = toUrl(candidate);
+            if (index > 1) {
+                info(Text.of(Msg.SOURCE_TRYING, index, total, url));
+            }
+            try {
+                ui.stage(Text.of(Msg.FETCHING_MANIFEST_FINGERPRINT));
+                // 先比指纹：发布目录里有 server.json.sha1 且与本地副本一致时，整份清单都不用下
+                if (!options.force) {
+                    String remote = remoteSha1(url);
+                    if (!remote.isEmpty() && remote.equalsIgnoreCase(localManifestSha1())) {
+                        info(Text.of(Msg.MANIFEST_SHA1_UNCHANGED, remote.substring(0, 8)));
+                        activeManifestUrl = url;
+                        return new ManifestHit(url, true, null, null);
+                    }
+                }
+                ui.stage(Text.of(Msg.DOWNLOADING_MANIFEST));
+                // 清单可能要下几十秒：进度条转不确定状态，接收进度回传到窗口
+                ui.total(0);
+                byte[] fetched = downloader.fetch(url, null, (done, size) -> ui.step(0, size > 0
+                        ? Text.of(Msg.MANIFEST_PROGRESS_TOTAL, mb(done), mb(size))
+                        : Text.of(Msg.MANIFEST_PROGRESS, mb(done))));
+                Manifest parsed = Manifest.parse(fetched);
+                activeManifestUrl = url;
+                if (index > 1) {
+                    info(Text.of(Msg.SOURCE_SELECTED, url));
+                }
+                return new ManifestHit(url, false, fetched, parsed);
+            } catch (IOException e) {
+                // 这一个源不通就换下一个：DNS、超时、HTTP 错误码与解析失败都算
+                failure = e;
+                Sources.failed(options, url);
+                Log.info(Text.of(Msg.SOURCE_FAILED_TRYING_NEXT, url, reasonOf(e)));
+            } catch (RuntimeException e) {
+                failure = new IOException(reasonOf(e), e);
+                Sources.failed(options, url);
+                Log.info(Text.of(Msg.SOURCE_FAILED_TRYING_NEXT, url, reasonOf(e)));
+            }
         }
-        String remote = remoteSha1(manifestUrl);
-        if (remote.isEmpty()) {
-            return false;
-        }
-        String local = localManifestSha1();
-        if (local.isEmpty() || !local.equalsIgnoreCase(remote)) {
-            return false;
-        }
-        info(Text.of(Msg.MANIFEST_SHA1_UNCHANGED, remote.substring(0, 8)));
-        return true;
+        throw failure == null ? new IOException(Text.of(Msg.NO_MANIFEST_SOURCE_CONFIGURED)) : failure;
     }
 
     /** 取 `<清单>.sha1`，只认纯哈希；取不到或内容不像哈希时返回空串 */
@@ -819,6 +857,73 @@ final class Sync {
             return text.matches("[0-9a-fA-F]{40}") ? text : "";
         } catch (IOException e) {
             return "";
+        }
+    }
+
+    private static String reasonOf(Throwable e) {
+        String message = e.getMessage();
+        return message == null || message.trim().isEmpty() ? e.toString() : message.trim();
+    }
+
+    /**
+     * 一次清单获取的结果。
+     *
+     * 指纹命中时 {@link #unchanged} 为 true、{@link #data} 与 {@link #manifest} 为 null，
+     * 调用方改用本地副本；否则两者都已就绪，相对地址也已按胜出的源解析。
+     */
+    private static final class ManifestHit {
+        final String url;
+        final boolean unchanged;
+        final byte[] data;
+        final Manifest manifest;
+
+        ManifestHit(String url, boolean unchanged, byte[] data, Manifest manifest) {
+            this.url = url;
+            this.unchanged = unchanged;
+            this.data = data;
+            this.manifest = manifest;
+        }
+    }
+
+    /**
+     * 清单源记录：本地状态目录里存着「这份清单是从哪个源拿的」。
+     *
+     * 本地清单内的相对地址要按它当时的源解析，不能按本轮的源 —— 切源之后两边的目录结构
+     * 未必相同，按错的基址比较会把整包文件判成已变更。
+     */
+    private static final String SOURCE_STATE = "last-manifest-source.txt";
+
+    /** 上一份本地清单来自哪个源；没有记录时返回空串 */
+    private String localManifestSource() {
+        Path file = options.stateDir.resolve(SOURCE_STATE);
+        if (!Files.isRegularFile(file)) {
+            return "";
+        }
+        try {
+            for (String line : Files.readAllLines(file, java.nio.charset.StandardCharsets.UTF_8)) {
+                String value = line.trim();
+                if (!value.isEmpty()) {
+                    return value;
+                }
+            }
+        } catch (IOException ignored) {
+            // 记录坏了就按没有记录处理，回落到本轮的源
+        }
+        return "";
+    }
+
+    /** 记下本轮清单来自哪个源，供下一轮解析本地清单的相对地址 */
+    private void rememberManifestSource(String url) {
+        Path file = options.stateDir.resolve(SOURCE_STATE);
+        if (url == null || url.trim().isEmpty()) {
+            return;
+        }
+        try {
+            Files.createDirectories(file.getParent());
+            Files.write(file, (url.trim() + System.lineSeparator())
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            info(Text.of(Msg.SOURCES_LAST_SOURCE_UNWRITABLE, file, e.getMessage()));
         }
     }
 
@@ -872,7 +977,10 @@ final class Sync {
             try {
                 byte[] data = Files.readAllBytes(path);
                 Manifest old = Manifest.parse(data);
-                old.resolveUrls(toUrl(options.manifest));
+                // 相对地址按「这份清单当初的源」解析：切源后两边目录结构未必相同，
+                // 按本轮的源解析会把整包文件判成已变更
+                String stored = localManifestSource();
+                old.resolveUrls(toUrl(stored.isEmpty() ? options.manifest : stored));
                 return old;
             } catch (IOException e) {
                 info(Text.of(Msg.IGNORING_OLD_MANIFEST, path, e.getMessage()));
