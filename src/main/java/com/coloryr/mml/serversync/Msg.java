@@ -300,7 +300,24 @@ enum Msg {
     MIRROR_LIST_UNREADABLE("资源镜像列表读不了，按未配置处理: %s (%s)", "Cannot read the resource mirror list, treating it as unset: %s (%s)"),
     MIRROR_FAILED_FALLBACK("镜像取不到，改用清单里的地址: %s (%s)", "Mirror could not serve the file, falling back to the manifest URL: %s (%s)"),
     MIRROR_DISABLED("镜像连续 %s 个文件都取不到，本轮不再尝试它: %s", "Mirror failed for %s files in a row; not trying it again this run: %s"),
-    MIRROR_MISS_SUMMARY("本轮有 %s 个文件改用清单里的地址取（镜像取不到这些文件）", "%s files had to be fetched from the manifest URL because no mirror could serve them");
+    MIRROR_MISS_SUMMARY("本轮有 %s 个文件改用清单里的地址取（镜像取不到这些文件）", "%s files had to be fetched from the manifest URL because no mirror could serve them"),
+    CHUNK_INDEX_LOADED("分片索引已载入：%s 个文件可按片下载（发布根 %s）", "Chunk index loaded: %s files can be downloaded in parts (publish base %s)"),
+    CHUNK_INDEX_UNUSABLE("分片索引不可用，按整件下载: %s (%s)", "Chunk index unusable, downloading whole files: %s (%s)"),
+    CHUNK_FALLBACK_WHOLE("分片候选都取不到，改用清单里的地址整件取: %s", "No chunk candidate could serve the file, fetching the whole file from the manifest URL: %s"),
+    CHUNK_LAYOUT_UNAVAILABLE("该地址没有分片布局: %s", "This address has no chunk layout: %s"),
+    CHUNK_PART_RETRY("分片第 %s 片取不到，补试一次: %s", "Chunk part %s failed, retrying once: %s"),
+    CHUNK_PART_MISMATCH("分片校验不过: %s (%s)", "Chunk part failed verification: %s (%s)"),
+    UPDATE_ONCE_PENDING("一次更新: 本轮应用 %s 个文件", "Update-once: %s file(s) to apply this run"),
+    UPDATE_ONCE_ALREADY("一次更新: %s 已经是第 %s 轮的内容，只补记记录",
+            "Update-once: %s already matches generation %s, recording it only"),
+    UPDATE_ONCE_APPLIED("一次更新: %s 已应用到第 %s 轮", "Update-once: %s applied at generation %s"),
+    UPDATE_ONCE_PAUSED("一次更新规则与本轮清单不配套，本轮暂不处理（旁文件记的清单指纹 %s）",
+            "Update-once rules do not belong to this manifest, skipping them this run (recorded manifest fingerprint %s)"),
+    UPDATE_ONCE_STATE_UNREADABLE("一次更新记录读不出来，本轮暂不处理一次更新文件: %s",
+            "Cannot read the update-once record, skipping update-once files this run: %s"),
+    UPDATE_ONCE_STATE_UNWRITABLE("一次更新记录写不了，文件已更新但本轮不登记: %s (%s)",
+            "Cannot save the update-once record; files were updated but this run is not recorded: %s (%s)"),
+    PLAN_UPDATE_ONCE("一次更新的文件 %s 个", "Files to apply once: %s");
 
     private final String zh;
     private final String en;

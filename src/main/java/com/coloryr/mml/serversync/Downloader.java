@@ -411,6 +411,178 @@ final class Downloader {
     }
 
     /**
+     * 下载一个文件，按候选地址逐个判断取整件还是分片。
+     *
+     * entry 为空时与 {@link #download(String, Path, String, String)} 完全相同。否则镜像候选里
+     * 命中整件源的取原件，其余从各自的发布根取片；分片候选全部失败后用清单里的原地址整件兜底。
+     */
+    boolean download(ChunkIndex.Entry entry, String url, Path target, String sha1, String sha256)
+            throws IOException {
+        if (entry == null) {
+            return download(url, target, sha1, sha256);
+        }
+        if (url == null || url.trim().isEmpty()) {
+            throw new IOException(Text.of(Msg.DOWNLOAD_URL_IS_EMPTY) + target);
+        }
+        if (Files.isRegularFile(target) && matches(target, sha1, sha256)) {
+            if (!quiet) {
+                Log.info("[skip] " + target);
+            }
+            return false;
+        }
+        Files.createDirectories(target.toAbsolutePath().normalize().getParent());
+        Path temp = target.resolveSibling(target.getFileName().toString() + ".part");
+        List<Candidate> candidates = mirrorUrls(url);
+        try {
+            for (int position = 0; position < candidates.size(); position++) {
+                Candidate candidate = candidates.get(position);
+                if (candidate.mirrorIndex >= 0 && !mirrorAlive(candidate.mirrorIndex)) {
+                    continue;
+                }
+                boolean more = position + 1 < candidates.size();
+                boolean manifestFallback = !more && candidates.size() > 1;
+                boolean whole = entry.owner().isWholeFile(candidate.url);
+                try {
+                    boolean downloaded = whole
+                            ? downloadFrom(candidate.url, target, temp, sha1, sha256, manifestFallback)
+                            : downloadChunked(entry, candidate.url, target, temp, sha1, sha256,
+                                    manifestFallback);
+                    if (candidate.mirrorIndex >= 0) {
+                        recordMirror(candidate.mirrorIndex, true);
+                    }
+                    return downloaded;
+                } catch (IOException e) {
+                    // 片缺失、哈希不符、403/451 这类都换下一个候选：分片布局只有镜像才提供
+                    if (candidate.mirrorIndex >= 0) {
+                        recordMirror(candidate.mirrorIndex, false);
+                    }
+                    if (!more) {
+                        break;
+                    }
+                    if (!quiet) {
+                        Log.info(Text.of(Msg.MIRROR_FAILED_FALLBACK, candidate.url, describe(e)));
+                    }
+                }
+            }
+            // 分片这条路走不通：原地址整件下载，与分片无关，能下就一定能用
+            if (!quiet) {
+                Log.info(Text.of(Msg.CHUNK_FALLBACK_WHOLE, target));
+            }
+            return downloadFrom(url, target, temp, sha1, sha256, false);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    /**
+     * 从一个候选地址按索引取片，顺序拉、逐片校验，拼完再核整件。
+     */
+    private boolean downloadChunked(ChunkIndex.Entry entry, String candidateUrl, Path target, Path temp,
+                                    String sha1, String sha256, boolean manifestFallback)
+            throws IOException {
+        Files.deleteIfExists(temp);
+        MessageDigest sha1Digest = digest("SHA-1");
+        MessageDigest sha256Digest = digest("SHA-256");
+        long total = entry.size;
+        long done = 0;
+        long lastDone = 0;
+        long lastTime = System.nanoTime();
+        try (OutputStream output = Files.newOutputStream(temp)) {
+            for (ChunkIndex.Part part : entry.parts) {
+                // 一片一个请求，取消与暂停都在片边界上立刻生效
+                Cancels.check();
+                String partUrl = entry.owner().partUrl(candidateUrl, entry, part.number);
+                if (partUrl.isEmpty()) {
+                    throw new IOException(Text.of(Msg.CHUNK_LAYOUT_UNAVAILABLE) + candidateUrl);
+                }
+                byte[] data = readPart(partUrl, part);
+                output.write(data);
+                if (!sha1.isEmpty()) {
+                    sha1Digest.update(data);
+                }
+                if (!sha256.isEmpty()) {
+                    sha256Digest.update(data);
+                }
+                done += data.length;
+                long now = System.nanoTime();
+                if (!quiet && now - lastTime >= REPORT_INTERVAL) {
+                    report(target, done, total, done - lastDone, now - lastTime);
+                    lastDone = done;
+                    lastTime = now;
+                }
+            }
+        }
+        if (!sha1.isEmpty() && !hex(sha1Digest.digest()).equalsIgnoreCase(sha1)) {
+            throw new VerifyException(Text.of(Msg.SHA1_MISMATCH) + target);
+        }
+        if (!sha256.isEmpty() && !hex(sha256Digest.digest()).equalsIgnoreCase(sha256)) {
+            throw new VerifyException(Text.of(Msg.SHA256_MISMATCH) + target);
+        }
+        try {
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+        if (manifestFallback) {
+            mirrorMisses.incrementAndGet();
+        }
+        if (!quiet) {
+            Log.info("[down] " + target);
+        }
+        return true;
+    }
+
+    /** 取一片；429 与瞬时 I/O 对同一片至多补试一次，长度或哈希不符换候选 */
+    private byte[] readPart(String url, ChunkIndex.Part part) throws IOException {
+        IOException last = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                return readPartOnce(url, part);
+            } catch (IOException e) {
+                if (attempt > 0 || e instanceof VerifyException) {
+                    throw e;
+                }
+                last = e;
+                if (!quiet) {
+                    Log.info(Text.of(Msg.CHUNK_PART_RETRY, part.number, describe(e)));
+                }
+                sleep(1000L);
+            }
+        }
+        throw last == null ? new IOException(Text.of(Msg.DOWNLOAD_FAILED)) : last;
+    }
+
+    private static byte[] readPartOnce(String url, ChunkIndex.Part part) throws IOException {
+        URLConnection connection = open(url, Collections.<String, String>emptyMap(), false);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(
+                (int) Math.min(part.size, 1024L * 1024L));
+        try (InputStream input = body(connection)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = input.read(buffer)) >= 0) {
+                Cancels.check();
+                if (out.size() + (long) read > part.size) {
+                    throw new VerifyException(Text.of(Msg.CHUNK_PART_MISMATCH, url, "超长"));
+                }
+                out.write(buffer, 0, read);
+            }
+        }
+        if (out.size() != part.size) {
+            throw new VerifyException(Text.of(Msg.CHUNK_PART_MISMATCH, url, "截断"));
+        }
+        byte[] data = out.toByteArray();
+        if (!hex(digest("SHA-256").digest(data)).equalsIgnoreCase(part.sha256)) {
+            throw new VerifyException(Text.of(Msg.CHUNK_PART_MISMATCH, url, "哈希不符"));
+        }
+        return data;
+    }
+
+    /** 一段字节的 SHA-1，用于核对分片索引里的清单指纹 */
+    static String sha1(byte[] data) {
+        return hex(digest("SHA-1").digest(data));
+    }
+
+    /**
      * 打印一条下载字节进度，约每秒一条
      *
      * - `target`: 目标文件，只取文件名

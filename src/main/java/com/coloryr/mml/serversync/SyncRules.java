@@ -21,17 +21,32 @@ final class SyncRules {
     static final String LEGACY_DISABLE_SUFFIX = ".disable";
 
     private static final SyncRules EMPTY = new SyncRules(
-            Collections.<String>emptyList(), Collections.<String>emptyList());
+            Collections.<String>emptyList(), Collections.<String>emptyList(),
+            Collections.<UpdateOnceRule>emptyList(), "");
 
     /** 历史废弃路径，只接受精确相对路径 */
     final List<String> removed;
+
+    /** 一次更新规则：发布端指定「这个文件只应用一轮」 */
+    final List<UpdateOnceRule> updateOnce;
+
+    /**
+     * 旁文件对应的主清单原始字节的 SHA-1；空串表示发布端没写。
+     *
+     * 与本轮实际收到的清单字节对不上时，说明旁文件属于别的包版本，
+     * 此时不处理一次更新文件，免得把上一版的规则套到新清单上。
+     */
+    final String manifestSha1;
 
     private final Set<String> exact = new HashSet<>();
     private final List<String> prefixes = new ArrayList<>();
     private final List<Pattern> globs = new ArrayList<>();
 
-    private SyncRules(List<String> removed, List<String> ignoreRules) {
+    private SyncRules(List<String> removed, List<String> ignoreRules,
+                      List<UpdateOnceRule> updateOnce, String manifestSha1) {
         this.removed = Collections.unmodifiableList(new ArrayList<>(removed));
+        this.updateOnce = Collections.unmodifiableList(new ArrayList<>(updateOnce));
+        this.manifestSha1 = manifestSha1 == null ? "" : manifestSha1.trim();
         for (String rule : ignoreRules) {
             String raw = rule == null ? "" : rule.trim().replace('\\', '/');
             // 结尾的 `/` 表示目录前缀，与发布端 path_matcher 一致
@@ -61,7 +76,75 @@ final class SyncRules {
             throw new IOException(Text.of(Msg.SYNC_RULES_ROOT_INVALID));
         }
         return new SyncRules(strings(root, "Removed", "removedFiles"),
-                strings(root, "Ignore", "noOverwriteFiles"));
+                strings(root, "Ignore", "noOverwriteFiles"),
+                updateOnce(root), Json.string(root, "ManifestSha1"));
+    }
+
+    /**
+     * 读一次更新规则。
+     *
+     * 每条只接受精确相对路径、正整数轮次与写明的下载地址；字段缺失或类型不对的条目
+     * 直接跳过（该文件本轮按普通条目处理），不影响其它规则。
+     */
+    private static List<UpdateOnceRule> updateOnce(Map<String, Object> root) {
+        List<UpdateOnceRule> out = new ArrayList<>();
+        List<Object> raw = Json.list(root.get("UpdateOnce"));
+        if (raw == null) {
+            return out;
+        }
+        for (Object value : raw) {
+            Map<String, Object> item = Json.map(value);
+            if (item == null) {
+                continue;
+            }
+            String file = Json.string(item, "File", "file", "Path", "path").trim();
+            if (file.isEmpty()) {
+                continue;
+            }
+            long generation = Json.number(item, "Generation", -1);
+            if (generation <= 0 || generation > Integer.MAX_VALUE) {
+                continue;
+            }
+            Object flag = item.get("Enabled");
+            if (flag != null && !(flag instanceof Boolean)) {
+                continue;
+            }
+            String url = Json.string(item, "Url", "url").trim();
+            String sha1 = Json.string(item, "Sha1", "sha1").trim();
+            String sha256 = Json.string(item, "Sha256", "sha256").trim();
+            if (url.isEmpty() || (sha1.isEmpty() && sha256.isEmpty())) {
+                continue;
+            }
+            out.add(new UpdateOnceRule(file, (int) generation,
+                    flag == null || ((Boolean) flag).booleanValue(), url, sha1, sha256,
+                    Json.bool(item, "Optional")));
+        }
+        return out;
+    }
+
+    /** 一条一次更新规则：文件、轮次、启用状态与下载地址 */
+    static final class UpdateOnceRule {
+        /** 清单里的相对路径，以 `/` 分隔 */
+        final String file;
+        /** 发布端给的轮次，从 1 开始 */
+        final int generation;
+        /** 是否启用；暂停后同一轮次不再重下 */
+        final boolean enabled;
+        final String url;
+        final String sha1;
+        final String sha256;
+        final boolean optional;
+
+        UpdateOnceRule(String file, int generation, boolean enabled, String url,
+                       String sha1, String sha256, boolean optional) {
+            this.file = file == null ? "" : file.trim();
+            this.generation = generation;
+            this.enabled = enabled;
+            this.url = url == null ? "" : url.trim();
+            this.sha1 = sha1 == null ? "" : sha1.trim();
+            this.sha256 = sha256 == null ? "" : sha256.trim();
+            this.optional = optional;
+        }
     }
 
     /** 生效的规则条数；无效写法（越界、空规则）不计入 */

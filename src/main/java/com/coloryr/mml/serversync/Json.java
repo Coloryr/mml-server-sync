@@ -50,6 +50,32 @@ final class Json {
         return "";
     }
 
+    /**
+     * 读一个整数；缺失、不是数字、超出 long 或换算后有小数时返回 fallback。
+     *
+     * 索引里的 Size、ChunkSize 这类字段必须整数，浮点数一律当错。
+     */
+    static long number(Map<String, Object> map, String key, long fallback) {
+        if (map == null) {
+            return fallback;
+        }
+        Object value = map.get(key);
+        if (!(value instanceof Number)) {
+            return fallback;
+        }
+        double raw = ((Number) value).doubleValue();
+        if (Double.isNaN(raw) || Double.isInfinite(raw)) {
+            return fallback;
+        }
+        if (raw != Math.floor(raw)) {
+            return fallback;
+        }
+        if (raw < Long.MIN_VALUE || raw > Long.MAX_VALUE) {
+            return fallback;
+        }
+        return (long) raw;
+    }
+
     static boolean bool(Map<String, Object> map, String key) {
         Object value = map.get(key);
         return value instanceof Boolean && (Boolean) value;

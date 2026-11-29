@@ -69,6 +69,19 @@ build/release/mml-server-sync-1.5.2.jar
 - `CHANGELOG.md` 新增对应版本；
 - 然后跑一次 `.gradlew releaseIndex` 生成 `index.json` 与版本化 jar。
 
+## 发布端的分片与一次更新
+
+这两个能力的主体在发布端的导出器（`GTNH290update/导出器`），客户端只负责读取产物：
+
+- `chunk-config.json`（仓库根，纳入版本控制）：`enabled` 打开后才切片；`chunkSizeBytes` 不得超过 8 MiB，
+  `minimumSizeBytes` 以下的文件不切；`wholeFileSources` 列出不切片的发布源（默认 `git.dafeimao.net`）。
+- 产物：`server.json.chunks.json` 与 `chunks/<整件 SHA-256>/<片大小>/000001.part`。
+  关闭 `enabled` 或没有超过门限的文件时不写索引，导出器会删掉残留索引。
+- 一次更新写在旁文件 `server.json.sync.json` 的 `UpdateOnce` 段（导出器配置项 `updateOnce`），
+  这些路径会从主清单 `Files` 移出并并入 `Ignore`。
+- 发布顺序：先让客户端升到能读索引的版本（1.12.0），再上传片并等镜像同步，
+  最后发布同一提交里的 `server.json`、`.sha1` 与 `.chunks.json`。
+- 回退：关闭对应端的 `enabled`，以更高 `PackVersion` 生成普通清单并发布空索引。
 ## 自更新
 
 启动时检查索引（默认 `https://www.coloryr.com/mml-server-sync/index.json`，与 jar 放在

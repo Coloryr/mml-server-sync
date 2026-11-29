@@ -73,6 +73,15 @@ final class Sync {
     private int removedCount;
     /** 本轮清单实际来自哪个源；解析本地副本的相对地址与写源记录都用它 */
     private String activeManifestUrl = "";
+    /**
+     * 一次更新的完成记录；规则不配套或记录读不出来时为 null，本轮暂不处理一次更新。
+     * 记录只在文件确认落盘后追加，下一轮据此跳过已经应用过的轮次。
+     */
+    private UpdateOnceState updateOnceState;
+    /** 一次更新记录有变动，收尾时要写盘 */
+    private boolean updateOnceDirty;
+    /** 本轮要应用的一次更新文件；这些条目已被移出主清单，下载任务由它们单独组装 */
+    private final List<PendingOnce> pendingOnce = new ArrayList<>();
 
     Sync(Options options, Progress ui) {
         this.options = options;
@@ -188,6 +197,8 @@ final class Sync {
 
         // 两条提前返回都不读旁文件：删除列表与屏蔽规则只在真正执行同步时生效
         rules = fetchSyncRules(manifestUrl);
+        // 一次更新的条目不在主清单里，必须照旁文件的规则自己算下载计划
+        prepareUpdateOnce(current, data);
 
         ui.stage(Text.of(Msg.CHECKING_LOCAL_FILES));
         validate(current);
@@ -211,6 +222,10 @@ final class Sync {
         if (options.dryRun) {
             printOptionalPlan(current);
             printPlan(current, old, removedFiles, removedDirs);
+            // 一次更新只报个数：与普通条目一样，dry-run 不登记也不下载
+            if (!pendingOnce.isEmpty()) {
+                info(Text.of(Msg.PLAN_UPDATE_ONCE, pendingOnce.size()));
+            }
             return Text.of(Msg.PLAN_ONLY_NO_FILES_CHANGED);
         }
         checkCancelled();
@@ -223,6 +238,8 @@ final class Sync {
 
         boolean needBase = current.base != null && (old == null || old.base == null);
         List<PlannedFile> files = changedFiles(current, selfJar);
+        // 分片索引只在本轮真要下文件时取：dry-run 与「没有要下的」都不该多发一个请求
+        ChunkIndex chunks = fetchChunkIndex(data, current, files);
         List<ArchivePlan> archives = archivePlans(old, current, removedDirs);
         int archiveCount = 0;
         for (ArchivePlan plan : archives) {
@@ -230,8 +247,9 @@ final class Sync {
                 archiveCount++;
             }
         }
-        int total = files.size() + archiveCount + (needBase ? 1 : 0);
-        info(Text.of(Msg.NEED_TO_HANDLE_ITEMS, total, files.size(), archiveCount, needBase ? 1 : 0));
+        int total = files.size() + pendingOnce.size() + archiveCount + (needBase ? 1 : 0);
+        info(Text.of(Msg.NEED_TO_HANDLE_ITEMS, total, files.size() + pendingOnce.size(), archiveCount,
+                needBase ? 1 : 0));
         // 下载一步、解压一步，进度条按两步走
         ui.total(total + archiveCount + (needBase ? 1 : 0));
 
@@ -241,12 +259,19 @@ final class Sync {
         if (needBase) {
             Manifest.BaseEntry base = current.base;
             baseTemp = tempDir.resolve(safeName(base.file));
-            tasks.add(new DownloadTask(base.url, baseTemp, base.sha1, base.sha256, null));
+            tasks.add(new DownloadTask(base.url, baseTemp, base.sha1, base.sha256, null, null));
         }
 
         for (PlannedFile planned : files) {
+            ChunkIndex.Entry chunk = chunks == null ? null : chunks.entry(planned.item.path);
             tasks.add(new DownloadTask(null, planned.target, planned.item.sha1, planned.item.sha256,
-                    planned.item));
+                    planned.item, chunk));
+        }
+
+        // 一次更新条目不在主清单里，分片索引也过滤掉了它们，这里按整件下发
+        for (PendingOnce once : pendingOnce) {
+            tasks.add(new DownloadTask(null, once.target, once.rule.sha1, once.rule.sha256,
+                    once.item, null));
         }
 
         List<ArchivePlan> downloaded = new ArrayList<>();
@@ -260,12 +285,14 @@ final class Sync {
                 throw new IOException(Text.of(Msg.CONFIG_ARCHIVE_HAS_NO_DOWNLOAD_URL) + plan.item.file);
             }
             Path temp = tempDir.resolve("archive-" + (archiveIndex++) + "-" + safeName(plan.item.file));
-            tasks.add(new DownloadTask(url, temp, plan.item.sha1, plan.item.sha256, null));
+            tasks.add(new DownloadTask(url, temp, plan.item.sha1, plan.item.sha256, null, null));
             downloaded.add(new ArchivePlan(plan.item, temp, false));
         }
 
         ui.stage(Text.of(Msg.DOWNLOADING_FILES));
         int done = downloadAll(tasks, total);
+        // 文件已校验落盘，一次更新的轮次立刻记下来：后面解压失败也不该重来一遍
+        recordUpdateOnce();
 
         if (baseTemp != null) {
             checkCancelled();
@@ -313,7 +340,8 @@ final class Sync {
         rememberManifestSource(activeManifestUrl);
         OptionalState.save(options.stateDir, OptionalState.entries(selections, hashesOf(current)));
         // 收尾计数：玩家反馈「没下载某个模组」时，看这四类计数就能判断走了哪条路径
-        info(Text.of(Msg.SYNC_SUMMARY, renamedCount, files.size() + archiveCount + (needBase ? 1 : 0),
+        info(Text.of(Msg.SYNC_SUMMARY, renamedCount,
+                files.size() + pendingOnce.size() + archiveCount + (needBase ? 1 : 0),
                 skippedCount, removedCount));
         // 镜像命中率：全走镜像时不打，免得每轮多一行噪声
         int mirrorMisses = downloader.mirrorMisses();
@@ -1599,6 +1627,159 @@ final class Sync {
         }
     }
 
+    /**
+     * 算出本轮要应用的一次更新文件。
+     *
+     * 一次更新的条目被发布端移出了主清单，改为写在旁文件的 UpdateOnce 里，
+     * 因此普通下载计划看不到它们，必须在这里单独组装。三类情况直接放行：
+     * 规则与本轮清单对不上（旁文件记的指纹不同，通常是镜像滞后）、
+     * 记录文件读不出来（无法确认哪些轮次已经做过）、旁文件本身没读到。
+     *
+     * - `current`: 本轮清单，用来核对旁文件的清单指纹
+     * - `data`: 本轮实际收到的清单原始字节
+     */
+    private void prepareUpdateOnce(Manifest current, byte[] data) {
+        pendingOnce.clear();
+        if (rules.updateOnce.isEmpty()) {
+            return;
+        }
+        if (!rulesFetched || !rulesAvailable) {
+            return;
+        }
+        String fingerprint = rules.manifestSha1 == null ? "" : rules.manifestSha1.trim();
+        if (fingerprint.isEmpty() || !fingerprint.equalsIgnoreCase(Downloader.sha1(data))) {
+            info(Text.of(Msg.UPDATE_ONCE_PAUSED, fingerprint.isEmpty()
+                    ? Text.of(Msg.NOT_SPECIFIED) : fingerprint));
+            return;
+        }
+        UpdateOnceState state = UpdateOnceState.load(options.stateDir);
+        if (state == null) {
+            info(Text.of(Msg.UPDATE_ONCE_STATE_UNREADABLE, UpdateOnceState.FILE_NAME));
+            return;
+        }
+        updateOnceState = state;
+        int applied = 0;
+        for (SyncRules.UpdateOnceRule rule : rules.updateOnce) {
+            String key = Fs.pathKey(rule.file);
+            if (key.isEmpty() || state.completed(key) >= rule.generation || !rule.enabled) {
+                continue;
+            }
+            Path target;
+            try {
+                target = Fs.resolveSafe(options.gameDir, rule.file);
+            } catch (IOException | RuntimeException e) {
+                info(Text.of(Msg.MANAGED_BAD_PATH, rule.file));
+                continue;
+            }
+            Path existing = existingVariant(target);
+            if (existing != null && Downloader.matches(existing, rule.sha1, rule.sha256)) {
+                // 内容已经是这一轮的了（上次写盘成功但记录没存下）：只补记录，不再下载。
+                // dry-run 不写盘：计划阶段不该改任何状态，否则「只看一眼」也会吞掉这一轮。
+                if (!options.dryRun) {
+                    state.record(key, rule.generation);
+                    updateOnceDirty = true;
+                }
+                info(Text.of(Msg.UPDATE_ONCE_ALREADY, rule.file, rule.generation));
+                continue;
+            }
+            boolean enabled;
+            if (!rule.optional) {
+                enabled = true;
+            } else {
+                // 自选的一次更新条目不在主清单里，弹窗也不会列它，所以 selections 通常没有记录。
+                // 剩下两种依据：玩家在本轮弹窗里改过选择就用它；本地已有停用副本说明玩家停用过，
+                // 此时必须写进停用副本，否则会同时留下启用与停用两份同样的文件。
+                Boolean chosen = selections.get(rule.file);
+                if (chosen != null) {
+                    enabled = chosen;
+                } else {
+                    enabled = existing == null || !isDisabled(existing);
+                }
+            }
+            Path desired = enabled ? target : withSuffix(target, DISABLED_SUFFIX);
+            Manifest.FileEntry item = new Manifest.FileEntry(rule.file, "", "", rule.url,
+                    rule.sha1, rule.sha256, false, rule.optional);
+            pendingOnce.add(new PendingOnce(rule, item, desired, key));
+            applied++;
+        }
+        if (updateOnceDirty) {
+            saveUpdateOnce();
+        }
+        if (applied > 0) {
+            info(Text.of(Msg.UPDATE_ONCE_PENDING, applied));
+        }
+    }
+
+    /**
+     * 下载阶段结束后登记一次更新的轮次。
+     *
+     * 必须在文件校验落盘之后立刻执行：紧接着的解压、归位都可能失败，
+     * 但文件本身已经到位，下一轮不该因为别的步骤出错而重下一遍。
+     */
+    private void recordUpdateOnce() {
+        if (pendingOnce.isEmpty() || updateOnceState == null) {
+            return;
+        }
+        for (PendingOnce once : pendingOnce) {
+            updateOnceState.record(once.key, once.rule.generation);
+            info(Text.of(Msg.UPDATE_ONCE_APPLIED, once.rule.file, once.rule.generation));
+        }
+        updateOnceDirty = true;
+        saveUpdateOnce();
+    }
+
+    /** 写一次更新记录；写不了只影响登记，文件已经就位，不中断同步 */
+    private void saveUpdateOnce() {
+        if (updateOnceState == null) {
+            return;
+        }
+        try {
+            updateOnceState.save(options.stateDir);
+            updateOnceDirty = false;
+        } catch (IOException e) {
+            info(Text.of(Msg.UPDATE_ONCE_STATE_UNWRITABLE, UpdateOnceState.FILE_NAME, describe(e)));
+        }
+    }
+
+    /**
+     * 取本轮的分片索引。
+     *
+     * 索引是旁文件：取不到、读不懂、指纹对不上、超限、条目不合约束一律当作没有，
+     * 调用方按整件下载，同步不会因此失败或留下半套文件。
+     *
+     * - `data`: 本轮实际收到的清单原始字节，用来核对索引里的清单指纹
+     * - `current`: 清单，索引里多出来的路径在这里过滤掉
+     * - `files`: 本轮确实要下载的条目，为空时不发请求
+     *
+     * # 返回值
+     *
+     * 可用的索引；没有就是 null
+     */
+    private ChunkIndex fetchChunkIndex(byte[] data, Manifest current, List<PlannedFile> files) {
+        if (files.isEmpty() || data == null || activeManifestUrl.isEmpty()) {
+            return null;
+        }
+        Set<String> knownPaths = new java.util.HashSet<>();
+        for (Manifest.FileEntry item : current.files) {
+            knownPaths.add(item.path);
+        }
+        String url = activeManifestUrl + ChunkIndex.INDEX_SUFFIX;
+        byte[] body;
+        try {
+            body = downloader.fetchQuiet(url);
+        } catch (IOException e) {
+            info(Text.of(Msg.CHUNK_INDEX_UNUSABLE, url, reasonOf(e)));
+            return null;
+        }
+        ChunkIndex index = ChunkIndex.loadOptional(body, Downloader.sha1(data), knownPaths);
+        if (index == null) {
+            info(Text.of(Msg.CHUNK_INDEX_UNUSABLE, url, Text.of(Msg.NOT_SPECIFIED)));
+            return null;
+        }
+        info(Text.of(Msg.CHUNK_INDEX_LOADED, index.fileCount(), index.publishBase()));
+        return index;
+    }
+
     private void saveState(byte[] data) throws IOException {
         Files.createDirectories(options.stateDir);
         Path target = options.stateDir.resolve("last-manifest.json");
@@ -1663,7 +1844,11 @@ final class Sync {
                     String url = task.entry == null
                             ? task.url
                             : downloader.resolveFile(task.entry);
-                    downloader.download(url, task.target, task.sha1, task.sha256);
+                    if (task.chunk == null) {
+                        downloader.download(url, task.target, task.sha1, task.sha256);
+                    } else {
+                        downloader.download(task.chunk, url, task.target, task.sha1, task.sha256);
+                    }
                     progress(finished.incrementAndGet(), total,
                             task.target.getFileName().toString());
                     return null;
@@ -1717,6 +1902,21 @@ final class Sync {
         }
     }
 
+    /** 本轮要应用的一个一次更新文件 */
+    private static final class PendingOnce {
+        final SyncRules.UpdateOnceRule rule;
+        final Manifest.FileEntry item;
+        final Path target;
+        final String key;
+
+        PendingOnce(SyncRules.UpdateOnceRule rule, Manifest.FileEntry item, Path target, String key) {
+            this.rule = rule;
+            this.item = item;
+            this.target = target;
+            this.key = key;
+        }
+    }
+
     /** 一个待下载条目 */
     private static final class DownloadTask {
         /// 直接可用的地址；为空时用 `entry` 解析平台地址
@@ -1729,13 +1929,17 @@ final class Sync {
         final String sha256;
         /// 清单里的文件条目；基础包与配置包为 null
         final Manifest.FileEntry entry;
+        /// 分片描述；没有索引或索引里没这一条时为 null，按整件下载
+        final ChunkIndex.Entry chunk;
 
-        DownloadTask(String url, Path target, String sha1, String sha256, Manifest.FileEntry entry) {
+        DownloadTask(String url, Path target, String sha1, String sha256, Manifest.FileEntry entry,
+                     ChunkIndex.Entry chunk) {
             this.url = url;
             this.target = target;
             this.sha1 = sha1;
             this.sha256 = sha256;
             this.entry = entry;
+            this.chunk = chunk;
         }
     }
 
