@@ -115,6 +115,9 @@ enum Msg {
     SOURCE_MANIFEST_SOURCE_URL_REPEATABLE_OR_COMMA_SEPARATED("  --source            追加一个清单源地址，可重复或逗号分隔；越靠前越优先", "  --source            Add a manifest source URL; repeatable or comma-separated, earlier wins"),
     SOURCES_FILE_SOURCE_LIST_FILE_DEFAULT_JAR_DIRECTORY_MML_SERVER_SYNC_SOURCES_TXT("  --sources-file      源列表文件；默认读同目录 mml-server-sync-sources.txt", "  --sources-file      Source list file; defaults to mml-server-sync-sources.txt next to the jar"),
     NO_SOURCES_FILE_DO_NOT_READ_THE_SOURCE_LIST_FILE("  --no-sources-file   不读源列表文件，只用 --source 与 --manifest", "  --no-sources-file   Do not read the source list file; use only --source and --manifest"),
+    MIRROR_RESOURCE_BASE_URL_REPEATABLE_OR_COMMA_SEPARATED("  --mirror            资源镜像基址，可重复或逗号分隔；越靠前越优先", "  --mirror            Resource mirror base URL; repeatable or comma-separated, earlier wins"),
+    MIRRORS_FILE_MIRROR_LIST_FILE_DEFAULT_JAR_DIRECTORY_MML_SERVER_SYNC_MIRRORS_TXT("  --mirrors-file      镜像列表文件；默认读同目录 mml-server-sync-mirrors.txt", "  --mirrors-file      Mirror list file; defaults to mml-server-sync-mirrors.txt next to the jar"),
+    NO_MIRRORS_FILE_DO_NOT_READ_THE_MIRROR_LIST_FILE("  --no-mirrors-file   不读镜像列表文件", "  --no-mirrors-file   Do not read the mirror list file"),
     SOURCE_TIMEOUT_TIMEOUT_SECONDS_FOR_FETCHING_A_MANIFEST_DEFAULT_20("  --source-timeout    清单获取的连接与单次读超时，秒；默认 20", "  --source-timeout    Connect and single-read timeout for manifests, seconds; default 20"),
     QUIET_LESS_OUTPUT("  --quiet             少输出", "  --quiet             Less output"),
     VERSION_SHOW_VERSION("  --version           显示版本", "  --version           Show version"),
@@ -290,7 +293,14 @@ enum Msg {
     SOURCE_SELECTED("本轮使用清单源 %s", "Using manifest source %s"),
     SOURCE_DEMOTED("清单源 %s 上次失败（%s 秒前），本轮排到候选末尾", "Manifest source %s failed %s seconds ago; trying it last this round"),
     SOURCES_FAILURE_RECORD_UNWRITABLE("清单源失败记录写不了，不影响本轮同步: %s (%s)", "Cannot record failed manifest sources; this sync is unaffected: %s (%s)"),
-    SOURCE_TIMEOUT_NEEDS_A_NUMBER("--source-timeout 需要整数秒: %s", "--source-timeout needs a whole number of seconds: %s");
+    SOURCE_TIMEOUT_NEEDS_A_NUMBER("--source-timeout 需要整数秒: %s", "--source-timeout needs a whole number of seconds: %s"),
+    MIRRORS_FILE_NOTE("  - 资源镜像：--mirror > 同目录 mml-server-sync-mirrors.txt（一行一个，全部生效）。镜像与清单里的发布目录结构一致，取不到就从清单里的地址重试；清单地址与文件地址不同站时写成 原基址=新基址。",
+            "  - Resource mirrors: --mirror > mml-server-sync-mirrors.txt next to the jar (one per line, all used). Mirrors keep the same layout as the manifest publish directory and fall back to the manifest URL on a miss; write old-base=new-base when the manifest and the files live on different hosts."),
+    MIRROR_LIST_LOADED("资源镜像列表取自 %s，共 %s 条", "Resource mirror list from %s: %s entries"),
+    MIRROR_LIST_UNREADABLE("资源镜像列表读不了，按未配置处理: %s (%s)", "Cannot read the resource mirror list, treating it as unset: %s (%s)"),
+    MIRROR_FAILED_FALLBACK("镜像取不到，改用清单里的地址: %s (%s)", "Mirror could not serve the file, falling back to the manifest URL: %s (%s)"),
+    MIRROR_DISABLED("镜像连续 %s 个文件都取不到，本轮不再尝试它: %s", "Mirror failed for %s files in a row; not trying it again this run: %s"),
+    MIRROR_MISS_SUMMARY("本轮有 %s 个文件改用清单里的地址取（镜像取不到这些文件）", "%s files had to be fetched from the manifest URL because no mirror could serve them");
 
     private final String zh;
     private final String en;

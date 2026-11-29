@@ -12,11 +12,13 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipException;
 
@@ -38,10 +40,138 @@ final class Downloader {
     private long manifestConnectMs = CONNECT_TIMEOUT;
     /** 清单获取的单次读超时；文件下载仍用 {@link #READ_TIMEOUT} */
     private long manifestReadMs = READ_TIMEOUT;
+    /** 连续这么多个文件都取不到就放弃一个镜像 */
+    private static final int MIRROR_MAX_CONSECUTIVE_FAILURES = 6;
+    /** 资源镜像，按优先级排列；空表示不用镜像，直接用清单里的地址 */
+    private volatile List<Mirrors.Mirror> mirrors = Collections.emptyList();
+    /** 清单的发布目录基址（清单地址去掉最后一段），只给「只写新基址」的镜像用 */
+    private volatile String publishBase = "";
+    /** 本轮有多少个文件是镜像取不到、改用清单地址取到的 */
+    private final AtomicInteger mirrorMisses = new AtomicInteger();
+    /** 各镜像的连续失败次数；下标与 {@link #mirrors} 对应，值为负表示本轮已放弃 */
+    private final Map<Integer, AtomicInteger> mirrorStreaks = new ConcurrentHashMap<>();
 
     Downloader(String apiKey, boolean quiet) {
         this.apiKey = apiKey == null ? "" : apiKey.trim();
         this.quiet = quiet;
+    }
+
+    /**
+     * 配置资源镜像。
+     *
+     * 镜像与清单里的发布目录结构一致，所以只有落在发布目录下的地址才能换成镜像地址；
+     * 清单直接写别处的绝对地址时照旧用它自己。
+     *
+     * - `bases`: 镜像基址，按优先级排列；空列表表示不用镜像
+     * - `manifestUrl`: 本轮清单地址，用来推出发布目录基址
+     */
+    void configureMirrors(List<Mirrors.Mirror> bases, String manifestUrl) {
+        this.mirrors = bases == null || bases.isEmpty()
+                ? Collections.<Mirrors.Mirror>emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(bases));
+        this.publishBase = publishBaseOf(manifestUrl);
+        this.mirrorStreaks.clear();
+    }
+
+    /** 本轮有多少个文件从清单地址取（镜像取不到） */
+    int mirrorMisses() {
+        return mirrorMisses.get();
+    }
+
+    /** 清单地址去掉最后一段得到的发布目录基址；不是 http(s) 地址时返回空串 */
+    private static String publishBaseOf(String manifestUrl) {
+        if (manifestUrl == null) {
+            return "";
+        }
+        String value = manifestUrl.trim();
+        if (!value.startsWith("http://") && !value.startsWith("https://")) {
+            return "";
+        }
+        int cut = value.length();
+        int query = value.indexOf('?');
+        int fragment = value.indexOf('#');
+        if (query >= 0) {
+            cut = Math.min(cut, query);
+        }
+        if (fragment >= 0) {
+            cut = Math.min(cut, fragment);
+        }
+        int slash = value.lastIndexOf('/', cut - 1);
+        if (slash <= value.indexOf("//") + 1) {
+            return "";
+        }
+        return value.substring(0, slash + 1);
+    }
+
+    /**
+     * 这个地址可以按镜像基址换成哪几个候选，镜像在前、原地址在最后。
+     *
+     * 地址不在发布目录下（清单直接写了别处的绝对地址）时只返回原地址。
+     */
+    private List<Candidate> mirrorUrls(String url) {
+        List<Candidate> out = new ArrayList<>();
+        List<Mirrors.Mirror> list = mirrors;
+        if (list.isEmpty()) {
+            out.add(new Candidate(url, -1));
+            return out;
+        }
+        List<String> seen = new ArrayList<>();
+        for (int index = 0; index < list.size(); index++) {
+            Mirrors.Mirror mirror = list.get(index);
+            String from = mirror.from.isEmpty() ? publishBase : mirror.from;
+            if (from.isEmpty() || !url.startsWith(from)) {
+                continue;
+            }
+            String candidate = mirror.to + url.substring(from.length());
+            if (candidate.equals(url) || seen.contains(candidate)) {
+                continue;
+            }
+            seen.add(candidate);
+            out.add(new Candidate(candidate, index));
+        }
+        out.add(new Candidate(url, -1));
+        return out;
+    }
+
+    /** 这个镜像还能不能试：连续失败够多就本轮放弃，免得每个文件都白等一次连接 */
+    private boolean mirrorAlive(int index) {
+        AtomicInteger streak = mirrorStreaks.get(index);
+        return streak == null || streak.get() >= 0;
+    }
+
+    /** 记一次镜像结果；连续失败到上限时打一行日志并放弃它 */
+    private void recordMirror(int index, boolean ok) {
+        if (index < 0) {
+            return;
+        }
+        AtomicInteger streak = mirrorStreaks.get(index);
+        if (streak == null) {
+            mirrorStreaks.putIfAbsent(index, new AtomicInteger());
+            streak = mirrorStreaks.get(index);
+        }
+        if (streak == null) {
+            return;
+        }
+        if (ok) {
+            streak.set(0);
+            return;
+        }
+        int count = streak.incrementAndGet();
+        if (count >= MIRROR_MAX_CONSECUTIVE_FAILURES && streak.getAndSet(-1) >= 0) {
+            String url = mirrors.get(index).to;
+            Log.info(Text.of(Msg.MIRROR_DISABLED, count, url));
+        }
+    }
+
+    /** 一个候选地址；`mirrorIndex` 为 -1 表示就是清单里的原地址 */
+    private static final class Candidate {
+        final String url;
+        final int mirrorIndex;
+
+        Candidate(String url, int mirrorIndex) {
+            this.url = url;
+            this.mirrorIndex = mirrorIndex;
+        }
     }
 
     String resolveFile(Manifest.FileEntry item) throws IOException {
@@ -153,11 +283,13 @@ final class Downloader {
         }
         Files.createDirectories(target.toAbsolutePath().normalize().getParent());
         Path temp = target.resolveSibling(target.getFileName() + ".part");
+        // 镜像与清单地址一起交给本轮：镜像取不到就当场换下一个，不必再来一轮重试
+        List<Candidate> candidates = mirrorUrls(url);
         IOException last = null;
         try {
             for (int attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++) {
                 try {
-                    return downloadOnce(url, target, temp, sha1, sha256);
+                    return downloadOnce(candidates, target, temp, sha1, sha256);
                 } catch (VerifyException e) {
                     // 文件下完了但哈希不对（常见于传输中断、只收到半截）：换一次连接也没用
                     throw e;
@@ -179,9 +311,49 @@ final class Downloader {
         }
     }
 
-    /** 下载一次；失败时由调用方决定是否重试 */
-    private boolean downloadOnce(String url, Path target, Path temp, String sha1, String sha256)
-            throws IOException {
+    /**
+     * 下载一次；失败时由调用方决定是否重试。
+     *
+     * 候选地址按顺序试：镜像取不到（4xx、连不上、下完哈希不符）就换下一个，
+     * 最后一个永远是清单里的地址，它失败才算真的失败。
+     */
+    private boolean downloadOnce(List<Candidate> candidates, Path target, Path temp,
+                                String sha1, String sha256) throws IOException {
+        IOException last = null;
+        for (int position = 0; position < candidates.size(); position++) {
+            Candidate candidate = candidates.get(position);
+            if (candidate.mirrorIndex >= 0 && !mirrorAlive(candidate.mirrorIndex)) {
+                continue;
+            }
+            boolean more = position + 1 < candidates.size();
+            // 最后一个候选就是清单里的原地址；走到这里说明前面的镜像都没取到
+            boolean manifestFallback = !more && candidates.size() > 1;
+            try {
+                boolean downloaded = downloadFrom(candidate.url, target, temp, sha1, sha256,
+                        manifestFallback);
+                if (candidate.mirrorIndex >= 0) {
+                    recordMirror(candidate.mirrorIndex, true);
+                }
+                return downloaded;
+            } catch (IOException e) {
+                if (candidate.mirrorIndex >= 0) {
+                    recordMirror(candidate.mirrorIndex, false);
+                }
+                if (!more) {
+                    throw e;
+                }
+                last = e;
+                if (!quiet) {
+                    Log.info(Text.of(Msg.MIRROR_FAILED_FALLBACK, candidate.url, describe(e)));
+                }
+            }
+        }
+        throw last == null ? new IOException(Text.of(Msg.DOWNLOAD_FAILED)) : last;
+    }
+
+    /** 从一个地址下载一次；回落到清单地址时记一笔，收尾时汇总 */
+    private boolean downloadFrom(String url, Path target, Path temp, String sha1, String sha256,
+                                 boolean manifestFallback) throws IOException {
         Files.deleteIfExists(temp);
         MessageDigest sha1Digest = digest("SHA-1");
         MessageDigest sha256Digest = digest("SHA-256");
@@ -225,6 +397,9 @@ final class Downloader {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (java.nio.file.AtomicMoveNotSupportedException e) {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            if (manifestFallback) {
+                mirrorMisses.incrementAndGet();
             }
             if (!quiet) {
                 Log.info("[down] " + target);

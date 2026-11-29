@@ -106,6 +106,11 @@ public final class Agent {
             args.add("--source-timeout");
             args.add(sourceTimeout);
         }
+        String mirrors = mirrors();
+        if (!mirrors.isEmpty()) {
+            args.add("--mirror");
+            args.add(mirrors);
+        }
         return args.toArray(new String[0]);
     }
 
@@ -181,6 +186,16 @@ public final class Agent {
     }
 
     /** 追加的候选清单源；JVM 属性优先，其次环境变量，逗号或分号分隔 */
+    /** 资源镜像基址；-Dmml.serverSync.mirrors 或 MML_SERVER_SYNC_MIRRORS。 */
+    private static String mirrors() {
+        String property = System.getProperty("mml.serverSync.mirrors", "").trim();
+        if (!property.isEmpty()) {
+            return property;
+        }
+        String env = System.getenv("MML_SERVER_SYNC_MIRRORS");
+        return env == null ? "" : env.trim();
+    }
+
     private static String sources() {
         String property = System.getProperty("mml.serverSync.sources", "").trim();
         if (!property.isEmpty()) {

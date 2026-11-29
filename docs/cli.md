@@ -48,6 +48,9 @@ java -jar mml-server-sync.jar -m ./server.json -g ./Instance/game --base-dir ./I
 | `--sources-file` | 源列表文件；默认读 jar 同目录的 `mml-server-sync-sources.txt` |
 | `--no-sources-file` | 不读源列表文件，只用 `--source` 与 `--manifest` |
 | `--source-timeout` | 清单获取的连接与单次读超时，秒；默认 20 |
+| `--mirror` | 资源镜像基址，可重复或逗号分隔；越靠前越优先 |
+| `--mirrors-file` | 镜像列表文件；默认读 jar 同目录的 `mml-server-sync-mirrors.txt` |
+| `--no-mirrors-file` | 不读镜像列表文件，只用 `--mirror` |
 | `--curseforge-api-key` | CurseForge API Key；缺省读环境变量 `CURSEFORGE_API_KEY` |
 | `--version` | 显示版本 |
 | `--help, -h` | 显示帮助 |
@@ -110,6 +113,40 @@ https://mirror-b.example.com/desktop/server.json
 优先级：`--source` / `-Dmml.serverSync.sources` / `MML_SERVER_SYNC_SOURCES` >
 源列表文件 > 启动器里的地址（`--manifest` 或 javaagent 参数）。
 清单里的相对地址按**胜出的那个源**解析，所以整包换域名后不需要另配。
+
+## 示例：优先从国内的资源镜像下载
+
+清单里的下载地址是绝对地址，指向发布站的某个目录；同一份内容的副本放在国内站点时，
+目录结构一般完全一致。把副本配成镜像，客户端会先取副本，取不到再回落到清单里的地址：
+
+```text
+# <jar 同目录>/mml-server-sync-mirrors.txt，一行一个，全部生效
+# 只写地址：发布目录由清单地址推出，适合清单与文件放在一起的情况
+https://gitee.com/someone/GTNH290update/raw/main/desktop/
+```
+
+清单走镜像、文件仍写在主站的绝对地址时，用「原基址=新基址」的形式：
+
+```text
+https://git.example.com/someone/GTNH290update/raw/branch/main/desktop/=https://gitee.com/someone/GTNH290update/raw/main/desktop/
+```
+
+命令行写法（排在列表文件之前）：
+
+```text
+--mirror=https://gitee.com/someone/GTNH290update/raw/main/desktop/
+--mirror=https://mirror-b.example.com/desktop/,https://mirror-c.example.com/desktop/
+--mirrors-file=D:\mirror\mirrors.txt
+--no-mirrors-file
+```
+
+行为：
+
+- 镜像与清单里的地址一起参与同一次尝试：镜像返回 4xx/5xx、连不上、下完哈希不符，就换下一个，
+  最后一个候选永远是清单里的地址
+- 某个镜像连续 6 个文件都取不到时本轮放弃它（打一行日志），免得整块不通的镜像拖住每个文件
+- 一个清单条目都没落到镜像上时不打任何额外日志；有回落时逐条记一行，收尾再汇总一行
+- 镜像只管文件，清单本身仍由 `--source` 那条链路负责
 
 ## 跳过部分自选模组
 

@@ -214,6 +214,7 @@ public final class Runner {
         Options options = new Options();
         // 显式来源先灌进来：-D 优先于环境变量，命令行里的 --source 排在它们前面
         addSources(options.sources, sourcesFromEnvironment());
+        addSources(options.mirrors, mirrorsFromEnvironment());
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
             if ("--help".equals(arg) || "-h".equals(arg)) {
@@ -251,6 +252,12 @@ public final class Runner {
                 options.update = true;
             } else if ("--no-sources-file".equals(arg)) {
                 options.noSourcesFile = true;
+            } else if ("--no-mirrors-file".equals(arg)) {
+                options.noMirrorsFile = true;
+            } else if (arg.startsWith("--mirror=")) {
+                addSources(options.mirrors, arg.substring("--mirror=".length()));
+            } else if (arg.startsWith("--mirrors-file=")) {
+                options.mirrorsFile = Paths.get(arg.substring("--mirrors-file=".length()));
             } else if (arg.startsWith("--source=")) {
                 addSources(options.sources, arg.substring("--source=".length()));
             } else if (arg.startsWith("--sources-file=")) {
@@ -291,6 +298,10 @@ public final class Runner {
                 options.logFile = Paths.get(value(args, ++i, arg));
             } else if ("--threads".equals(arg)) {
                 options.threads = threadsOf(value(args, ++i, arg));
+            } else if ("--mirror".equals(arg)) {
+                addSources(options.mirrors, value(args, ++i, arg));
+            } else if ("--mirrors-file".equals(arg)) {
+                options.mirrorsFile = Paths.get(value(args, ++i, arg));
             } else if ("--source".equals(arg)) {
                 addSources(options.sources, value(args, ++i, arg));
             } else if ("--sources-file".equals(arg)) {
@@ -330,6 +341,15 @@ public final class Runner {
     }
 
     /** JVM 属性优先、其次环境变量的候选源；都没有时返回空串 */
+    private static String mirrorsFromEnvironment() {
+        String value = System.getProperty("mml.serverSync.mirrors", "").trim();
+        if (!value.isEmpty()) {
+            return value;
+        }
+        String env = System.getenv("MML_SERVER_SYNC_MIRRORS");
+        return env == null ? "" : env.trim();
+    }
+
     private static String sourcesFromEnvironment() {
         String property = System.getProperty("mml.serverSync.sources", "").trim();
         if (!property.isEmpty()) {
@@ -437,6 +457,9 @@ public final class Runner {
         System.out.println(Text.of(Msg.SOURCES_FILE_SOURCE_LIST_FILE_DEFAULT_JAR_DIRECTORY_MML_SERVER_SYNC_SOURCES_TXT));
         System.out.println(Text.of(Msg.NO_SOURCES_FILE_DO_NOT_READ_THE_SOURCE_LIST_FILE));
         System.out.println(Text.of(Msg.SOURCE_TIMEOUT_TIMEOUT_SECONDS_FOR_FETCHING_A_MANIFEST_DEFAULT_20));
+        System.out.println(Text.of(Msg.MIRROR_RESOURCE_BASE_URL_REPEATABLE_OR_COMMA_SEPARATED));
+        System.out.println(Text.of(Msg.MIRRORS_FILE_MIRROR_LIST_FILE_DEFAULT_JAR_DIRECTORY_MML_SERVER_SYNC_MIRRORS_TXT));
+        System.out.println(Text.of(Msg.NO_MIRRORS_FILE_DO_NOT_READ_THE_MIRROR_LIST_FILE));
         System.out.println(Text.of(Msg.QUIET_LESS_OUTPUT));
         System.out.println(Text.of(Msg.VERSION_SHOW_VERSION));
         System.out.println(Text.of(Msg.HELP_H_SHOW_HELP));
@@ -453,6 +476,7 @@ public final class Runner {
         System.out.println(Text.of(Msg.ONLY_ZIP_CONFIG_PACKS_ARE_SUPPORTED_THE_GENERATOR_EMITS_ZIP_FOR_ARCHIVES_BASE));
         System.out.println(Text.of(Msg.UPDATE_INDEX_FILE_NOTE));
         System.out.println(Text.of(Msg.SOURCES_FILE_NOTE));
+        System.out.println(Text.of(Msg.MIRRORS_FILE_NOTE));
         System.out.println(Text.of(Msg.MANAGED_FILES_DROPPED_FROM_THE_NEW_MANIFEST_ARE_REMOVED_FILES_OUTSIDE_IT_ARE_UNTOUCHED));
         System.out.println(Text.of(Msg.LANGUAGE_NOTE));
         System.out.println(Text.of(Msg.UI_SCALE_NOTE));

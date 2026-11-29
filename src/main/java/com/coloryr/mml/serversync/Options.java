@@ -37,6 +37,12 @@ final class Options {
     boolean noSourcesFile;
     /** 清单获取的连接与单次读超时，毫秒；只作用于清单，文件下载仍用固定值 */
     long sourceTimeoutMs = 20000L;
+    /** 资源镜像基址，顺序即优先级；--mirror、JVM 属性与环境变量都汇总到这里 */
+    final java.util.List<String> mirrors = new java.util.ArrayList<>();
+    /** --mirrors-file 指定的镜像列表文件；null 表示按默认目录查找 {@link Mirrors#FILE_NAME} */
+    Path mirrorsFile;
+    /** --no-mirrors-file：跳过镜像列表文件，只用显式镜像 */
+    boolean noMirrorsFile;
     /** 这次强制跳过的可选模组，清单里的相对路径，`/` 分隔 */
     final java.util.List<String> skip = new java.util.ArrayList<>();
     /** --skip-file 指定的文件；null 表示没给 */

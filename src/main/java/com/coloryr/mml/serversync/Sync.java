@@ -141,6 +141,8 @@ final class Sync {
             // 相对地址一律按胜出的源解析：切源之后资源目录未必与默认源一致
             current = hit.manifest;
             current.resolveUrls(manifestUrl);
+            // 资源镜像：路径结构与清单的发布目录一致，取不到就回落到清单里的地址
+            downloader.configureMirrors(Mirrors.resolve(options), manifestUrl);
         } catch (IOException e) {
             // 清单没拉到等于一个文件都没动：游戏模式只记日志，别让服务器掉线锁死启动
             // （--ask-on-failure 时抛给 Runner 弹窗，让玩家选重试还是跳过）
@@ -313,6 +315,11 @@ final class Sync {
         // 收尾计数：玩家反馈「没下载某个模组」时，看这四类计数就能判断走了哪条路径
         info(Text.of(Msg.SYNC_SUMMARY, renamedCount, files.size() + archiveCount + (needBase ? 1 : 0),
                 skippedCount, removedCount));
+        // 镜像命中率：全走镜像时不打，免得每轮多一行噪声
+        int mirrorMisses = downloader.mirrorMisses();
+        if (mirrorMisses > 0) {
+            info(Text.of(Msg.MIRROR_MISS_SUMMARY, mirrorMisses));
+        }
         return Text.of(Msg.SYNC_COMPLETE_VERSION, current.packVersion);
     }
 
