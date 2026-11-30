@@ -3,6 +3,50 @@
 版本号只比较数字段（`1.8.0 > 1.7.0 > 1.6.0`）。每个版本按「新增 / 改进 / 修复」归类，
 更细的行为说明见 [docs/](docs/) 下对应文档。
 
+## 1.10.0 — 2026-11-30
+
+**协议收敛：只剩 `server.json` 与 `server_info.json`**
+
+- 去掉 `server.json.sha1`、所有旁文件（`server.json.sync.json` / `server.json.chunks.json`），
+  以及本地状态 JSON（`last-manifest.json` / `update-once-state.json`）。
+- 同步字段直接写在清单顶层：`Sources` / `DownloadSources` / `Chunks` / `UpdateOnce`；
+  旧的 `"Sync": { ... }` 包裹层仍兼容读取。
+- 清单不再写 `Name` / `PackVersion`：包名、版本、更新日志与清单 `Sha1` 都在
+  `server_info.json`；客户端先取它，`Sha1` 一致就不下载清单。
+- 实例里只保留 `server.json` 与 `server.json.old`：写新清单前把旧的复制成 `.old`，
+  失败时两份都不动。
+
+**新增**
+
+- 清单多源：`Sources` 随清单下发并保存在本地，主源失败自动换下一个；
+  `--source` / `--source-timeout`（或 JVM 属性、环境变量）可手动追加。
+- 下载源：`DownloadSources` 配多个镜像，取不到当场回落清单原地址，
+  连续 6 个文件失败本轮放弃该源；`--mirror` 可手动追加（`基址` 或 `原基址=新基址`）。
+- 大文件分片：`Chunks` 内联索引，逐片校验后拼接；索引或分片不可用时回落整件。
+- 一次更新：`UpdateOnce` 内联，轮次与本地旧清单对比，不需要额外状态文件。
+- 断点续传：失败或取消保留 `.part`，下次带 `Range` 续下；服务端不支持 Range 时
+  整份重下，回 416 时作废重来。
+- 归档格式：在 zip 之外支持 tar / tar.gz（tar.xz、7z 仍不支持并明确报错）。
+- 整目录删除（空包墓碑、`Over` 清理、旧目录差异）改为移入系统回收站，
+  系统不支持时退回直接删除。
+- 自更新索引可用 jar 同目录 `mml-server-sync-index.txt` 覆盖。
+
+**对齐 MML**
+
+- `Archives` 支持 `Action`：`extract` / `deletePath` / `deleteFile`。
+- 自选模组首次安装装成 `.disabled`；发布端换文件名后按项目身份继承启用 / 停用。
+- 读取 MML `gui_setting.json` 的 `ServerPack.Skipped`，换启动器不重新询问。
+
+**改进**
+
+- 同步成功后写实例根清单，失败保留旧版本；收尾汇总镜像回落与一次更新数量。
+- 清单请求、文件下载分别使用独立超时。
+
+**移除**
+
+- `--sources-file` / `--no-sources-file` / `--mirrors-file` / `--no-mirrors-file`
+  与 jar 同目录的源 / 镜像文本配置：源列表随清单下发。
+
 ## 1.9.0 — 2026-11-09
 
 **新增**

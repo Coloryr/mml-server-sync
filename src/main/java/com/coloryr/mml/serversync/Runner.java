@@ -246,6 +246,12 @@ public final class Runner {
                 options.update = false;
             } else if ("--update".equals(arg)) {
                 options.update = true;
+            } else if (arg.startsWith("--source=")) {
+                addAddresses(options.sources, arg.substring("--source=".length()));
+            } else if (arg.startsWith("--source-timeout=")) {
+                options.sourceTimeoutMs = sourceTimeoutOf(arg.substring("--source-timeout=".length()));
+            } else if (arg.startsWith("--mirror=")) {
+                addAddresses(options.mirrors, arg.substring("--mirror=".length()));
             } else if (arg.startsWith("--update-url=")) {
                 options.updateUrl = arg.substring("--update-url=".length());
             } else if (arg.startsWith("--update-index=")) {
@@ -282,6 +288,12 @@ public final class Runner {
                 options.logFile = Paths.get(value(args, ++i, arg));
             } else if ("--threads".equals(arg)) {
                 options.threads = threadsOf(value(args, ++i, arg));
+            } else if ("--source".equals(arg)) {
+                addAddresses(options.sources, value(args, ++i, arg));
+            } else if ("--source-timeout".equals(arg)) {
+                options.sourceTimeoutMs = sourceTimeoutOf(value(args, ++i, arg));
+            } else if ("--mirror".equals(arg)) {
+                addAddresses(options.mirrors, value(args, ++i, arg));
             } else if ("--update-url".equals(arg) || "-u".equals(arg)) {
                 options.updateUrl = value(args, ++i, arg);
             } else if ("--update-index".equals(arg)) {
@@ -300,8 +312,73 @@ public final class Runner {
                 options.apiKey = env;
             }
         }
+        // 显式参数优先，再补 JVM 属性与环境变量；同一地址只保留第一次出现
+        addAddresses(options.sources, sourcesFromEnvironment());
+        addAddresses(options.mirrors, mirrorsFromEnvironment());
         readSkipFile(options);
         return options;
+    }
+
+    /**
+     * JVM 属性优先、其次环境变量的候选清单源。
+     *
+     * @return 逗号或分号分隔的清单源；没配时空串
+     */
+    private static String sourcesFromEnvironment() {
+        String property = System.getProperty("mml.serverSync.sources", "").trim();
+        if (!property.isEmpty()) {
+            return property;
+        }
+        String env = System.getenv("MML_SERVER_SYNC_SOURCES");
+        return env == null ? "" : env.trim();
+    }
+
+    /**
+     * JVM 属性优先、其次环境变量的下载源。
+     *
+     * @return 逗号或分号分隔的下载源；没配时空串
+     */
+    private static String mirrorsFromEnvironment() {
+        String property = System.getProperty("mml.serverSync.mirrors", "").trim();
+        if (!property.isEmpty()) {
+            return property;
+        }
+        String env = System.getenv("MML_SERVER_SYNC_MIRRORS");
+        return env == null ? "" : env.trim();
+    }
+
+    /**
+     * 解析逗号或分号分隔的地址，追加到列表（重复项跳过）。
+     *
+     * @param target 目标列表
+     * @param value 原值
+     */
+    private static void addAddresses(List<String> target, String value) {
+        for (String part : (value == null ? "" : value).split("[,;]")) {
+            String url = part.trim();
+            if (!url.isEmpty() && !target.contains(url)) {
+                target.add(url);
+            }
+        }
+    }
+
+    /**
+     * 解析清单获取超时，单位秒，最小 1 秒。
+     *
+     * @param value 秒数
+     * @return 毫秒
+     * @throws UsageException 不是正整数时
+     */
+    private static long sourceTimeoutOf(String value) throws UsageException {
+        try {
+            long seconds = Long.parseLong(value.trim());
+            if (seconds < 1) {
+                throw new UsageException(Text.of(Msg.SOURCE_TIMEOUT_NEEDS_A_NUMBER, value));
+            }
+            return seconds * 1000L;
+        } catch (NumberFormatException e) {
+            throw new UsageException(Text.of(Msg.SOURCE_TIMEOUT_NEEDS_A_NUMBER, value));
+        }
     }
 
 /** 解析逗号分隔的 `--skip` 值，路径统一成 `/` 分隔 */

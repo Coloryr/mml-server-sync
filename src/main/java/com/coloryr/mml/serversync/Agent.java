@@ -108,6 +108,21 @@ public final class Agent {
             args.add("--update-url");
             args.add(index);
         }
+        String sources = sources();
+        if (!sources.isEmpty()) {
+            args.add("--source");
+            args.add(sources);
+        }
+        String sourceTimeout = sourceTimeout();
+        if (!sourceTimeout.isEmpty()) {
+            args.add("--source-timeout");
+            args.add(sourceTimeout);
+        }
+        String mirrors = mirrors();
+        if (!mirrors.isEmpty()) {
+            args.add("--mirror");
+            args.add(mirrors);
+        }
         return args.toArray(new String[0]);
     }
 
@@ -195,6 +210,48 @@ public final class Agent {
             return property;
         }
         String env = System.getenv("MML_SERVER_SYNC_SKIP");
+        return env == null ? "" : env.trim();
+    }
+
+    /**
+     * 追加的候选清单源；JVM 属性优先，其次环境变量，逗号或分号分隔。
+     *
+     * @return 清单源；没配时空串
+     */
+    private static String sources() {
+        String property = System.getProperty("mml.serverSync.sources", "").trim();
+        if (!property.isEmpty()) {
+            return property;
+        }
+        String env = System.getenv("MML_SERVER_SYNC_SOURCES");
+        return env == null ? "" : env.trim();
+    }
+
+    /**
+     * 清单获取超时，单位秒；JVM 属性优先，其次环境变量。
+     *
+     * @return 秒数；没配时空串
+     */
+    private static String sourceTimeout() {
+        String property = System.getProperty("mml.serverSync.sourceTimeout", "").trim();
+        if (!property.isEmpty()) {
+            return property;
+        }
+        String env = System.getenv("MML_SERVER_SYNC_SOURCE_TIMEOUT");
+        return env == null ? "" : env.trim();
+    }
+
+    /**
+     * 追加的下载源；JVM 属性优先，其次环境变量，逗号或分号分隔。
+     *
+     * @return 下载源；没配时空串
+     */
+    private static String mirrors() {
+        String property = System.getProperty("mml.serverSync.mirrors", "").trim();
+        if (!property.isEmpty()) {
+            return property;
+        }
+        String env = System.getenv("MML_SERVER_SYNC_MIRRORS");
         return env == null ? "" : env.trim();
     }
 

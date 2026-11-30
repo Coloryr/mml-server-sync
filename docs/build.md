@@ -46,7 +46,7 @@ Premain-Class: com.coloryr.mml.serversync.Agent
 
 ```text
 build/release/index.json
-build/release/mml-server-sync-1.9.0.jar
+build/release/mml-server-sync-1.10.0.jar
 ```
 
 - `version` / `url` 取 `build.gradle` 的版本号，jar 名固定为 `mml-server-sync-<version>.jar`；
@@ -80,8 +80,8 @@ build/release/mml-server-sync-1.9.0.jar
 
 ```json
 {
-  "version": "1.9.0",
-  "url": "mml-server-sync-1.9.0.jar",
+  "version": "1.10.0",
+  "url": "mml-server-sync-1.10.0.jar",
   "sha1": "可选的 SHA1，填了就校验",
   "sha256": "可选的 SHA256，填了就校验",
   "notes": "可选，只写进日志"
@@ -97,6 +97,10 @@ build/release/mml-server-sync-1.9.0.jar
   `MML_SERVER_SYNC_UPDATE_URL=...`；填目录会自动补 `index.json`，本地调试可用
   `file:///D:/.../index.json`（或直接给本地目录）。旧写法 `--update-index` /
   `mml.serverSync.updateIndex` / `MML_SERVER_SYNC_INDEX` 仍可用。
+- 也可以不写参数：在 jar 同目录放 `mml-server-sync-index.txt`，一行一个地址，
+  `#` 开头为注释，取第一条有效行；优先级为显式参数 > 配置文件 > 内置默认值。
+- 同目录还可放 `mml-server-sync-sources.txt`（清单源，多行全部生效）与
+  `mml-server-sync-mirrors.txt`（资源镜像，多行全部生效），查找位置与索引配置文件相同。
 - 关掉自更新：`--no-update`、`-Dmml.serverSync.update=false`、`MML_SERVER_SYNC_NO_UPDATE=1`。
 - 索引必须是 JSON：地址被指到网页（常见于域名首页）时只记一行
   `更新索引返回的是网页而不是 JSON，跳过自更新`，不影响同步。

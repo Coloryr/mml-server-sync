@@ -32,7 +32,7 @@ java -jar mml-server-sync.jar -m ./server.json -g ./Instance/game --base-dir ./I
 | `--game-dir, -g` | 游戏目录；mods、config 等写到这里 |
 | `--base-dir` | 基础包解压根目录；默认 `.minecraft` 的父目录，否则同游戏目录 |
 | `--state-dir` | 状态目录；默认 `<game-dir>/.mml-server-sync` |
-| `--force` | 忽略清单指纹，强制重新读取清单并同步 |
+| `--force` | 跳过「清单字节相同就跳过」的判断，强制重新比对并同步 |
 | `--dry-run` | 只打印计划，不下载、不删除、不解压，也不弹窗 |
 | `--no-delete` | 不删除旧清单里已移除的受管文件 / 目录 |
 | `--quiet` | 少输出 |
@@ -47,6 +47,9 @@ java -jar mml-server-sync.jar -m ./server.json -g ./Instance/game --base-dir ./I
 | `--no-update` / `--update` | 关 / 开自更新（默认开） |
 | `--update-url, -u` | 自更新地址：`index.json` 或它所在的目录（自动补 `index.json`）；也认本地路径；默认项目主页的 `index.json` |
 | `--update-index` | 旧写法，等同 `--update-url` |
+| `--source` | 手动追加清单源，可重复或逗号分隔；优先级高于清单里的 `Sources` |
+| `--source-timeout` | 清单获取的连接与单次读超时，秒；默认 20 |
+| `--mirror` | 手动追加下载源：`基址` 或 `原基址=新基址`；优先级高于清单里的 `DownloadSources` |
 | `--curseforge-api-key` | CurseForge API Key；缺省读环境变量 `CURSEFORGE_API_KEY` |
 | `--version` | 显示版本 |
 | `--help, -h` | 显示帮助 |
@@ -59,7 +62,7 @@ java -jar mml-server-sync.jar -m ./server.json -g ./Instance/game --base-dir ./I
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 成功；或清单指纹命中而跳过；或取消时选了「跳过更新」 |
+| `0` | 成功；或清单字节未变而跳过；或取消时选了「跳过更新」 |
 | `1` | 同步失败；或取消时选了「结束游戏」 |
 | `2` | 参数错误 |
 | `3` | 更新失败提示框里选了「关闭游戏」（Agent 会据此中止启动） |
@@ -97,6 +100,31 @@ java -jar mml-server-sync.jar -m "https://example.com/server.json" -g ".minecraf
 给了 `--skip` 时自动弹窗不再出现，但进度窗的「自选模组」按钮仍然可用。
 未列出的自选模组按状态文件里的选择处理。详见 [optional-mods.md](optional-mods.md)。
 
+## 多清单源与下载源
+
+两者都由清单的 `Sync` 段下发，命令行不再有对应参数：
+
+```json
+"Sources": ["https://主站/server.json", "https://备用/server.json"],
+"DownloadSources": [{ "From": "https://主站/desktop/", "To": "https://镜像/desktop/" }]
+```
+
+- `Sources`：客户端取到后随 `server.json` 保存在本地，主源不通自动换下一个；
+- `DownloadSources`：文件优先从镜像取，取不到当场回落清单原地址。
+
+需要临时加源时可以手动指定，优先级高于清单：
+
+```text
+--source https://mirror.example.com/server.json      # 可重复或逗号分隔
+--source-timeout 8
+--mirror https://gitee.com/someone/pack/raw/main/desktop/
+--mirror=https://主站/desktop/=https://镜像/desktop/
+```
+
+`--mirror` 只写基址时，原基址由本轮清单地址推出。
+
+详见 [sync.md](sync.md#清单源与下载源)。
+
 ## 换自更新地址
 
 更新器自身也从网上取新版本。发布方把 `index.json` 放在别处时，用 `--update-url` 指过去：
@@ -106,6 +134,9 @@ java -jar mml-server-sync.jar -m "https://example.com/server.json" -g ".minecraf
 --update-url https://example.com/mml-server-sync/index.json
 --update-url D:\pack\index.json                            # 本地文件，方便离线测试
 ```
+
+也可以不写参数，在 jar 同目录放 `mml-server-sync-index.txt`（一行一个地址，
+`#` 开头为注释，取第一条有效行），优先级低于显式参数、高于内置默认值。
 
 `--update-index` 是同一参数的旧写法。Agent 模式改用
 `-Dmml.serverSync.updateUrl=...` 或环境变量 `MML_SERVER_SYNC_UPDATE_URL`。

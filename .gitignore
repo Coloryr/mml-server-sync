@@ -2,3 +2,5 @@ build/
 .gradle/
 doc/
 /.idea
+/docs/mml-new-feature-spec.md
+/docs/mml-baseline-compare.md

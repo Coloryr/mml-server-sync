@@ -33,6 +33,12 @@ public final class Options {
     public boolean update = true;
     /** 自更新地址（索引文件或目录）；空串表示用 {@link Updater#DEFAULT_INDEX} */
     public String updateUrl = "";
+    /** 手动追加的清单源，顺序即优先级；--source、JVM 属性与环境变量都汇总到这里 */
+    public final List<String> sources = new ArrayList<>();
+    /** 手动追加的下载源：`基址` 或 `原基址=新基址` */
+    public final List<String> mirrors = new ArrayList<>();
+    /** 清单获取的连接与单次读超时，毫秒 */
+    public long sourceTimeoutMs = 20000L;
     /** 这次强制跳过的可选模组，清单里的相对路径，`/` 分隔 */
     public final List<String> skip = new ArrayList<>();
     /** --skip-file 指定的文件；null 表示没给 */

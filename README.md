@@ -5,33 +5,40 @@ MML 服务器实例（整合包）的独立更新器：读取 MML 生成的 `ser
 启动器使用，也支持 FCL / PojavLauncher 等安卓启动器；不兼容 HMCL
 `server-manifest.json` 或其他清单格式。
 
-当前版本 **1.9.0**，更新记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.10.0**，更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 与 MML 的关系
 
-- MML 的清单本体只有 `server.json`（发布时另生成 `server.json.sha1` 指纹）；
-  可选模组和配置同步方式都在这一份清单里。
+- MML 的清单本体只有 `server.json`；可选模组、配置同步方式，以及本更新器的
+  多源 / 下载源 / 分片 / 一次更新都写在这一份清单的 `Sync` 段里。
 - MML 启动器自己启动游戏时，Agent 会识别并跳过同步，改用 MML 原生逻辑，不会双跑。
-- `server.json.sync.json` / `server.json.notes.json` 是**本更新器的扩展**，
-  MML 不生成也不读取；完整差异见 [docs/differences.md](docs/differences.md)。
+- 不再有 `server.json.sha1`、`server.json.sync.json`、`server.json.chunks.json` 等旁文件；
+  发布端只产出 `server.json` 与展示用的 `server_info.json`。
+  完整差异见 [docs/differences.md](docs/differences.md)。
 
 ## 特性
 
-- **增量更新**：先比 `server.json.sha1` 指纹，再按 SHA-1 / SHA-256 比对，只下载缺失
-  或内容变化的文件；指纹变了就按新清单同步。
+- **增量更新**：先取 `server_info.json` 的 `Sha1`，与本地 `server.json` 一致就整次跳过；
+  不一致才下载清单，再按 SHA-1 / SHA-256 比对，只下载缺失或内容变化的文件。
 - **两种入口**：Java Agent 直挂游戏 JVM，在 `main` 之前完成更新；也支持
   `java -jar` 命令行 / 启动器「启动前脚本」。
 - **配置目录四种同步方式**：压缩包整包 / 压缩包本目录 / 逐文件整目录 / 逐文件本目录，
   按目录选一种；另有「不同步」「删除目录」。
 - **自选模组**：`Optional` 条目勾选才下载/更新，不勾选本次跳过、旧文件保留；
   支持每次启动改选、记住选择、`--skip` / `--skip-file`。
-- **更新器扩展**：可用 `server.json.sync.json` 的 `Removed` / `Ignore`
-  清理历史废弃文件、保护玩家私有文件；可用 `server.json.notes.json` 显示模组简介。
+- **清单扩展**：`Sync` 段承载清单源、下载源、分片与一次更新；没有单独的旁文件。
 - **安全落盘**：单文件先写 `.part`，哈希校验通过后原子替换；下载中断不覆盖旧版本，
   瞬时错误自动重试。
 - **进度与取消**：Swing 进度窗显示阶段、进度与当前文件，可暂停、跳过本次更新或
   结束游戏；失败时可选择重试 / 跳过 / 关闭游戏。
-- **自更新**：读取更新索引（默认 `https://www.coloryr.com/mml-server-sync/index.json`），
+- **清单多源**：清单里的 `Sources` 自带多个清单地址，客户端保存后主源不通自动换下一个。
+- **下载源**：清单里的 `DownloadSources` 配多个镜像基址，取不到当场回落，
+  连续 6 个文件失败本轮放弃该源。
+- **大文件分片**：清单里的 `Chunks` 给大文件配分片，按片下载、逐片校验再拼接；
+  分片不可用或取不到自动回落整件。
+- **一次更新**：旁文件 `UpdateOnce` 给指定文件配轮次，实例应用一轮后不再重复下发。
+- **自更新**：读取更新索引（默认 `https://www.coloryr.com/mml-server-sync/index.json`，
+  也可用 jar 同目录 `mml-server-sync-index.txt` 覆盖），
   新版本下载到 jar 同目录的 `update/`，下次启动由独立类加载器加载；用 `--update-url`
   （或 `-Dmml.serverSync.updateUrl` / `MML_SERVER_SYNC_UPDATE_URL`）可以换成自己的更新地址。
 - **界面**：中英双语按系统语言切换；FCL / Pojav / Zalith 等移动启动器自动放大界面，
@@ -75,12 +82,15 @@ java -jar mml-server-sync.jar -m https://example.com/server.json -g "D:\Instance
 
 | 参数 | 说明 |
 | --- | --- |
-| `--force` | 忽略清单指纹，强制重新读取清单并同步 |
+| `--force` | 跳过「清单字节相同就跳过」的判断，强制重新比对并同步 |
 | `--dry-run` | 只打印计划，不下载、不删除、不解压、不写状态 |
 | `--skip` | 指定自选模组本次不下载；可重复或逗号分隔 |
 | `--no-delete` | 不删除旧清单里已移除的受管文件 |
 | `--no-gui` | 不显示进度窗 |
 | `--update-url` | 自更新地址（jar 自身）；可填 `index.json` 或它所在的目录 |
+| `--source` | 手动追加清单源，可重复或逗号分隔；优先级高于清单里的 `Sources` |
+| `--source-timeout` | 清单获取的连接与单次读超时，秒；默认 20 |
+| `--mirror` | 手动追加下载源：`基址` 或 `原基址=新基址`；优先级高于清单里的 `DownloadSources` |
 
 完整参数、退出码见 [docs/cli.md](docs/cli.md)。
 
@@ -109,7 +119,7 @@ MML 的「配置文件」页按目录选一种：
 另外还有两个辅助状态：
 
 - **不同步**：这个目录不参与同步，父目录整包时也会被排除；
-- **删除目录**：生成空 zip + `Over`，客户端据此删除该目录。
+- **删除目录**：MML 导出为 `Action: deletePath` 条目；也支持空 zip + `Over` 的旧写法。
 
 选择原则：
 
@@ -119,13 +129,14 @@ MML 的「配置文件」页按目录选一种：
 - 玩家完全私有的目录 → **不同步**；
 - 需要清理旧目录 → **删除目录**，不要靠删 `Archives` 条目。
 
-本更新器支持这四种方式；压缩包部分只支持 zip，MML 原生还支持 tar / tar.gz / tar.xz。
+本更新器支持这四种方式；压缩包支持 zip / tar / tar.gz，tar.xz / 7z 需要先转换。
 
 ## 自选模组
 
 清单里 `Optional: true` 的条目按这次的选择决定是否下载：
 
-- 勾选：本次下载/更新清单里的版本；本地没有文件时按原名安装；
+- 勾选：本次下载/更新清单里的版本；本地没有文件时装成 `xxx.jar.disabled`（与 MML 一致），
+  上次启用过的则装成启用；
 - 不勾选：本次不下载，本地旧文件（启用或 `.disabled`）原样保留。
 
 勾选不会主动改变启用/禁用状态：本地已有 `xxx.jar` 就更新 `xxx.jar`，已有
@@ -144,33 +155,25 @@ Agent 模式还可用 `-Dmml.serverSync.skip=...` 或环境变量 `MML_SERVER_SY
 
 ## 更新器扩展
 
-这两份文件不是 MML 的设计，MML 不生成也不读取，需要发布端手动额外放置：
-
-### `server.json.sync.json`
-
-放在 `server.json` 同目录，更新器按 `<清单 URL>.sync.json` 读取：
+协议全部在 `server.json` 的 `Sync` 段里，没有旁文件：
 
 ```json
-{
-  "Removed": ["mods/old.jar"],
-  "Ignore": ["options.txt", "shaderpacks/", "mods/*自选*"]
-}
+"Sources": ["https://主站/server.json", "https://备用/server.json"],
+"DownloadSources": [{ "From": "https://主站/desktop/", "To": "https://镜像/desktop/" }],
+"Chunks": { "Version": 1, "WholeFileSources": [], "Files": { } },
+"UpdateOnce": [
+  { "File": "config/once.cfg", "Generation": 1, "Enabled": true,
+    "Url": "https://example.com/files/config/once.cfg", "Sha1": "…" }
+]
 ```
 
-- `Removed`：历史废弃路径，首次同步与跨版本升级都能清理；仍在清单里、受保护、
-  归档目录内和越界的路径不删。
-- `Ignore`：目录前缀 / 通配 / 精确匹配，忽略大小写；命中的文件不下载、不覆盖、
-  自选模组也不更新它，且不被 `Removed` 或旧清单差异删除。
-- 旁文件不存在（404 / 本地文件缺失）时按空规则处理，旧清单删除照常；只有网络故障、
-  返回网页或 JSON 损坏等无法确认的情况才停删除。
-- 改了旁文件要同时改动 `server.json`（让 `.sha1` 变化），否则指纹命中会跳过整次同步。
+- `Sources`：清单源候选，客户端取到后随 `server.json` 保存在本地；主源挂了自动换下一个。
+- `DownloadSources`：文件下载源，取不到当场回落，清单原地址永远是最后一个候选。
+- `Chunks`：大文件分片索引，随清单一起下发。
+- `UpdateOnce`：给指定文件配独立轮次；是否已应用由本地 `server.json` 与
+  `server.json.old` 的轮次对比得出，不再需要状态文件。
 
-### `server.json.notes.json`
-
-可选的模组简介，JSON 对象，键是清单里的相对路径，值是简介文字；没有时留空。
-
-> 同一份包同时给 MML 和本更新器用时，不要把关键删除/保护逻辑只放在扩展里：
-> MML 用户不会执行 `Removed` / `Ignore`。
+发布端只产出 `server.json`、展示用的 `server_info.json`，以及清单引用的文件。
 
 ## 状态与日志
 
@@ -178,11 +181,19 @@ Agent 模式还可用 `-Dmml.serverSync.skip=...` 或环境变量 `MML_SERVER_SY
 
 | 文件 / 目录 | 内容 |
 | --- | --- |
-| `last-manifest.json` | 上次同步的清单原文，用于指纹比对和读取旧清单 |
 | `optional-state.txt` | 自选模组下载选择记录（内容哈希 + 路径 + `1`/`0`） |
 | `optional-prompt.txt` | 「记住我的选择，以后不再显示」标记（`suppress=1`） |
 | `mml-server-sync.log` | 同步日志 |
 | `tmp/` | 配置包 / 基础包的下载中转目录 |
+
+实例根只保留两份清单，与 MML 同位置：
+
+| 文件 | 内容 |
+| --- | --- |
+| `server.json` | 当前清单；成功同步后原子替换 |
+| `server.json.old` | 上一份清单；写入新清单前自动复制，用于差异对比、一次更新轮次与手动回滚 |
+
+同步失败时两份都不动，等于自然回滚；`--dry-run` 不写。
 
 自更新使用的 `update/` 目录在 **jar 同目录**，不在状态目录里。
 
@@ -203,7 +214,7 @@ Agent 模式还可用 `-Dmml.serverSync.skip=...` 或环境变量 `MML_SERVER_SY
 ## 要求
 
 - 运行：Java 8–25；构建：JDK 17+（Gradle 用 `--release 8` 产出 Java 8 字节码）。
-- 只支持 zip 格式的配置包与基础包。
+- 配置包与基础包支持 zip / tar / tar.gz；tar.xz、7z 等需先转换。
 - 需要能访问清单里的下载地址；CurseForge 条目没带 URL 时用 API Key 或 CDN 规则。
 - Android 启动器的 AWT 可能初始化失败，此时自动退回无界面同步，不影响文件更新。
 
@@ -212,8 +223,10 @@ Agent 模式还可用 `-Dmml.serverSync.skip=...` 或环境变量 `MML_SERVER_SY
 - 不会安装 Java、加载器或游戏本体，也不执行 MML 的模组依赖检查、在线信息回写。
 - 不回写实例的游戏版本/加载器，也不维护 `mml-link`；MML 导出的 MMC/Prism 包里的
   `mmc-pack.json` / `instance.cfg` 是静态的。
-- 更新器压缩包只支持 zip；MML 原生支持更多格式。
-- `server.json.sync.json` / `server.json.notes.json` 只对使用本更新器的启动器生效。
+- 更新器压缩包支持 zip / tar / tar.gz，仍不支持 tar.xz / 7z；MML 原生支持的更全。
+- 分片下载要求镜像目录同时提供 `files/` 与 `chunks/` 两套布局；没有分片索引时按整件下载。
+- 清单源、下载源、分片与一次更新都在清单的 `Sync` 段；旧版 MML / 第三方工具会忽略该段。
+- 没有 `server.json.sha1`：每次启动都会下载清单，字节相同才跳过后续同步。
 - 清单条目没有 `ProjectId`（自定义条目）时，身份按路径计算：发布端换了文件名会被
   当成新条目，选择记录也按路径记，下次会重新询问。
 

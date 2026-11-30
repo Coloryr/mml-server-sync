@@ -13,16 +13,20 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipException;
 
+import com.coloryr.mml.serversync.Main;
 import com.coloryr.mml.serversync.util.Cancels;
 import com.coloryr.mml.serversync.util.Json;
 import com.coloryr.mml.serversync.util.Log;
@@ -35,14 +39,187 @@ public final class Downloader {
     private static final long REPORT_INTERVAL = 1_000_000_000L;
     /** 单个文件最多尝试次数：Connection reset 这类瞬时错误重试往往就好 */
     private static final int DOWNLOAD_ATTEMPTS = 3;
+    /** 连接超时，清单与文件下载共用的默认值 */
+    static final long CONNECT_TIMEOUT = 20000L;
+    /** 单次读超时，文件下载用的默认值 */
+    static final long READ_TIMEOUT = 120000L;
+    /** 连续这么多个文件都取不到就放弃一个镜像 */
+    private static final int MIRROR_MAX_CONSECUTIVE_FAILURES = 6;
 
     private final String apiKey;
     private final boolean quiet;
     private final Map<String, String> resolved = new ConcurrentHashMap<>();
+    /** 清单获取的连接超时；文件下载仍用 {@link #CONNECT_TIMEOUT} */
+    private long manifestConnectMs = CONNECT_TIMEOUT;
+    /** 清单获取的单次读超时；文件下载仍用 {@link #READ_TIMEOUT} */
+    private long manifestReadMs = READ_TIMEOUT;
+    /** 资源镜像，按优先级排列；空表示不用镜像，直接用清单里的地址 */
+    private volatile List<Manifest.DownloadSource> mirrors = Collections.emptyList();
+    /** 清单的发布目录基址（清单地址去掉最后一段），只给「只写新基址」的镜像用 */
+    private volatile String publishBase = "";
+    /** 本轮有多少个文件是镜像取不到、改用清单地址取到的 */
+    private final AtomicInteger mirrorMisses = new AtomicInteger();
+    /** 各镜像的连续失败次数；下标与 {@link #mirrors} 对应，值为负表示本轮已放弃 */
+    private final Map<Integer, AtomicInteger> mirrorStreaks = new ConcurrentHashMap<>();
 
     public Downloader(String apiKey, boolean quiet) {
         this.apiKey = apiKey == null ? "" : apiKey.trim();
         this.quiet = quiet;
+    }
+
+    /**
+     * 设置清单获取的超时。
+     *
+     * 只影响清单与清单指纹这类小 JSON，文件下载仍用 {@link #CONNECT_TIMEOUT} 与
+     * {@link #READ_TIMEOUT}：慢速发布服务器上大文件本来就该给足时间，清单则可以更快
+     * 判定失败并切到下一个源。两者都不设总时限，只限单次操作。
+     *
+     * @param connectMs 连接超时，小于 1000 毫秒按 1000 处理
+     * @param readMs 单次读超时，小于 1000 毫秒按 1000 处理
+     */
+    public void manifestTimeout(long connectMs, long readMs) {
+        this.manifestConnectMs = Math.max(1000L, connectMs);
+        this.manifestReadMs = Math.max(1000L, readMs);
+    }
+
+    /**
+     * 配置资源镜像。
+     *
+     * 镜像与清单里的发布目录结构一致，所以只有落在发布目录下的地址才能换成镜像地址；
+     * 清单直接写别处的绝对地址时照旧用它自己。
+     *
+     * @param bases 镜像基址，按优先级排列；空列表表示不用镜像
+     * @param manifestUrl 本轮清单地址，用来推出发布目录基址
+     */
+    public void configureMirrors(List<Manifest.DownloadSource> bases, String manifestUrl) {
+        this.mirrors = bases == null || bases.isEmpty()
+                ? Collections.<Manifest.DownloadSource>emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(bases));
+        this.publishBase = publishBaseOf(manifestUrl);
+        this.mirrorStreaks.clear();
+    }
+
+    /**
+     * 本轮有多少个文件从清单地址取（镜像取不到）。
+     *
+     * @return 回落次数
+     */
+    public int mirrorMisses() {
+        return mirrorMisses.get();
+    }
+
+    /**
+     * 清单地址去掉最后一段得到的发布目录基址；不是 http(s) 地址时返回空串。
+     *
+     * @param manifestUrl 清单地址
+     * @return 发布目录基址
+     */
+    private static String publishBaseOf(String manifestUrl) {
+        if (manifestUrl == null) {
+            return "";
+        }
+        String value = manifestUrl.trim();
+        if (!value.startsWith("http://") && !value.startsWith("https://")) {
+            return "";
+        }
+        int cut = value.length();
+        int query = value.indexOf('?');
+        int fragment = value.indexOf('#');
+        if (query >= 0) {
+            cut = Math.min(cut, query);
+        }
+        if (fragment >= 0) {
+            cut = Math.min(cut, fragment);
+        }
+        int slash = value.lastIndexOf('/', cut - 1);
+        if (slash <= value.indexOf("//") + 1) {
+            return "";
+        }
+        return value.substring(0, slash + 1);
+    }
+
+    /**
+     * 这个地址可以按镜像基址换成哪几个候选，镜像在前、原地址在最后。
+     *
+     * 地址不在发布目录下（清单直接写了别处的绝对地址）时只返回原地址。
+     *
+     * @param url 清单里的下载地址
+     * @return 候选地址
+     */
+    private List<Candidate> mirrorUrls(String url) {
+        List<Candidate> out = new ArrayList<>();
+        List<Manifest.DownloadSource> list = mirrors;
+        if (list.isEmpty()) {
+            out.add(new Candidate(url, -1));
+            return out;
+        }
+        List<String> seen = new ArrayList<>();
+        for (int index = 0; index < list.size(); index++) {
+            Manifest.DownloadSource mirror = list.get(index);
+            String from = mirror.from.isEmpty() ? publishBase : mirror.from;
+            if (from.isEmpty() || !url.startsWith(from)) {
+                continue;
+            }
+            String candidate = mirror.to + url.substring(from.length());
+            if (candidate.equals(url) || seen.contains(candidate)) {
+                continue;
+            }
+            seen.add(candidate);
+            out.add(new Candidate(candidate, index));
+        }
+        out.add(new Candidate(url, -1));
+        return out;
+    }
+
+    /**
+     * 这个镜像还能不能试：连续失败够多就本轮放弃，免得每个文件都白等一次连接。
+     *
+     * @param index 镜像下标
+     * @return 还能试时 true
+     */
+    private boolean mirrorAlive(int index) {
+        AtomicInteger streak = mirrorStreaks.get(index);
+        return streak == null || streak.get() >= 0;
+    }
+
+    /**
+     * 记一次镜像结果；连续失败到上限时打一行日志并放弃它。
+     *
+     * @param index 镜像下标；-1 表示清单原地址
+     * @param ok 是否成功
+     */
+    private void recordMirror(int index, boolean ok) {
+        if (index < 0) {
+            return;
+        }
+        AtomicInteger streak = mirrorStreaks.get(index);
+        if (streak == null) {
+            mirrorStreaks.putIfAbsent(index, new AtomicInteger());
+            streak = mirrorStreaks.get(index);
+        }
+        if (streak == null) {
+            return;
+        }
+        if (ok) {
+            streak.set(0);
+            return;
+        }
+        int count = streak.incrementAndGet();
+        if (count >= MIRROR_MAX_CONSECUTIVE_FAILURES && streak.getAndSet(-1) >= 0) {
+            String url = mirrors.get(index).to;
+            Log.info(Text.of(Msg.MIRROR_DISABLED, count, url));
+        }
+    }
+
+    /** 一个候选地址；`mirrorIndex` 为 -1 表示就是清单里的原地址 */
+    private static final class Candidate {
+        final String url;
+        final int mirrorIndex;
+
+        Candidate(String url, int mirrorIndex) {
+            this.url = url;
+            this.mirrorIndex = mirrorIndex;
+        }
     }
 
     /**
@@ -182,94 +359,431 @@ public final class Downloader {
         }
         Files.createDirectories(target.toAbsolutePath().normalize().getParent());
         Path temp = target.resolveSibling(target.getFileName() + ".part");
+        // 镜像与清单地址一起交给本轮：镜像取不到就当场换下一个，不必再来一轮重试
+        List<Candidate> candidates = mirrorUrls(url);
         IOException last = null;
-        try {
-            for (int attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++) {
-                try {
-                    return downloadOnce(url, target, temp, sha1, sha256);
-                } catch (VerifyException e) {
-                    // 文件下完了但哈希不对（常见于传输中断、只收到半截）：换一次连接也没用
-                    throw e;
-                } catch (IOException e) {
-                    last = e;
-                    if (attempt < DOWNLOAD_ATTEMPTS) {
-                        if (!quiet) {
-                            Log.info(Text.of(Msg.DOWNLOAD_RETRY, attempt, target.getFileName(),
-                                    Log.describe(e)));
-                        }
-                        sleep(400L * attempt);
+        for (int attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++) {
+            try {
+                return downloadOnce(candidates, target, temp, sha1, sha256);
+            } catch (VerifyException e) {
+                // 文件下完了但哈希不对（常见于传输中断、只收到半截）：换一次连接也没用
+                throw e;
+            } catch (IOException e) {
+                last = e;
+                if (attempt < DOWNLOAD_ATTEMPTS) {
+                    if (!quiet) {
+                        Log.info(Text.of(Msg.DOWNLOAD_RETRY, attempt, target.getFileName(),
+                                Log.describe(e)));
                     }
+                    sleep(400L * attempt);
                 }
             }
-            throw last == null ? new IOException(Text.of(Msg.DOWNLOAD_FAILED)) : last;
-        } finally {
-            // 成功时临时文件已被移走；失败、取消、线程被中断都不能留下半截文件
-            Files.deleteIfExists(temp);
         }
+        // 失败时保留 .part：下次从断点接着下
+        throw last == null ? new IOException(Text.of(Msg.DOWNLOAD_FAILED)) : last;
     }
 
     /**
-     * 下载一次；失败时由调用方决定是否重试
+     * 下载一次；失败时由调用方决定是否重试。
      *
-     * @param url 下载地址
+     * 候选地址按顺序试：镜像取不到（4xx、连不上、下完哈希不符）就换下一个，
+     * 最后一个永远是清单里的地址，它失败才算真的失败。
+     *
+     * @param candidates 候选地址，镜像在前、原地址在最后
      * @param target 落盘位置
      * @param temp 临时文件
      * @param sha1 期望 SHA1
      * @param sha256 期望 SHA256
      * @return 真的下载了返回 true
      */
-    private boolean downloadOnce(String url, Path target, Path temp, String sha1, String sha256)
+    private boolean downloadOnce(List<Candidate> candidates, Path target, Path temp,
+                                 String sha1, String sha256) throws IOException {
+        IOException last = null;
+        for (int position = 0; position < candidates.size(); position++) {
+            Candidate candidate = candidates.get(position);
+            if (candidate.mirrorIndex >= 0 && !mirrorAlive(candidate.mirrorIndex)) {
+                continue;
+            }
+            boolean more = position + 1 < candidates.size();
+            // 最后一个候选就是清单里的原地址；走到这里说明前面的镜像都没取到
+            boolean manifestFallback = !more && candidates.size() > 1;
+            try {
+                boolean downloaded = downloadFrom(candidate.url, target, temp, sha1, sha256,
+                        manifestFallback);
+                if (candidate.mirrorIndex >= 0) {
+                    recordMirror(candidate.mirrorIndex, true);
+                }
+                return downloaded;
+            } catch (IOException e) {
+                if (candidate.mirrorIndex >= 0) {
+                    recordMirror(candidate.mirrorIndex, false);
+                }
+                if (!more) {
+                    throw e;
+                }
+                last = e;
+                if (!quiet) {
+                    Log.info(Text.of(Msg.MIRROR_FAILED_FALLBACK, candidate.url, Log.describe(e)));
+                }
+            }
+        }
+        throw last == null ? new IOException(Text.of(Msg.DOWNLOAD_FAILED)) : last;
+    }
+
+    /**
+     * 从候选地址下载一个文件，按候选逐个判断取整件还是分片。
+     *
+     * entry 为空时与 {@link #download(String, Path, String, String)} 完全相同。否则镜像候选里
+     * 命中整件源的取原件，其余从各自的发布根取片；分片候选全部失败后用清单里的原地址整件兜底。
+     *
+     * @param entry 分片描述；null 表示整件下载
+     * @param url 清单里的下载地址
+     * @param target 落盘位置
+     * @param sha1 期望 SHA1
+     * @param sha256 期望 SHA256
+     * @return 真的下载了返回 true
+     */
+    public boolean download(ChunkIndex.Entry entry, String url, Path target, String sha1, String sha256)
+            throws IOException {
+        if (entry == null) {
+            return download(url, target, sha1, sha256);
+        }
+        if (url == null || url.trim().isEmpty()) {
+            throw new IOException(Text.of(Msg.DOWNLOAD_URL_IS_EMPTY) + target);
+        }
+        if (Files.isRegularFile(target) && matches(target, sha1, sha256)) {
+            if (!quiet) {
+                Log.info("[skip] " + target);
+            }
+            return false;
+        }
+        Files.createDirectories(target.toAbsolutePath().normalize().getParent());
+        Path temp = target.resolveSibling(target.getFileName() + ".part");
+        List<Candidate> candidates = mirrorUrls(url);
+        try {
+            for (int position = 0; position < candidates.size(); position++) {
+                Candidate candidate = candidates.get(position);
+                if (candidate.mirrorIndex >= 0 && !mirrorAlive(candidate.mirrorIndex)) {
+                    continue;
+                }
+                boolean more = position + 1 < candidates.size();
+                boolean manifestFallback = !more && candidates.size() > 1;
+                boolean whole = entry.owner().isWholeFile(candidate.url);
+                try {
+                    boolean downloaded = whole
+                            ? downloadFrom(candidate.url, target, temp, sha1, sha256, manifestFallback)
+                            : downloadChunked(entry, candidate.url, target, temp, sha1, sha256,
+                                    manifestFallback);
+                    if (candidate.mirrorIndex >= 0) {
+                        recordMirror(candidate.mirrorIndex, true);
+                    }
+                    return downloaded;
+                } catch (IOException e) {
+                    // 片缺失、哈希不符、403/451 这类都换下一个候选：分片布局只有镜像才提供
+                    if (candidate.mirrorIndex >= 0) {
+                        recordMirror(candidate.mirrorIndex, false);
+                    }
+                    if (!more) {
+                        break;
+                    }
+                    if (!quiet) {
+                        Log.info(Text.of(Msg.MIRROR_FAILED_FALLBACK, candidate.url, Log.describe(e)));
+                    }
+                }
+            }
+            // 分片这条路走不通：原地址整件下载，与分片无关，能下就一定能用
+            if (!quiet) {
+                Log.info(Text.of(Msg.CHUNK_FALLBACK_WHOLE, target));
+            }
+            return downloadFrom(url, target, temp, sha1, sha256, false);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    /**
+     * 从一个地址按索引取片，顺序拉、逐片校验，拼完再核整件。
+     *
+     * @param entry 分片描述
+     * @param candidateUrl 候选地址
+     * @param target 落盘位置
+     * @param temp 临时文件
+     * @param sha1 期望 SHA1
+     * @param sha256 期望 SHA256
+     * @param manifestFallback 是否已回落到清单地址
+     * @return 真的下载了返回 true
+     */
+    private boolean downloadChunked(ChunkIndex.Entry entry, String candidateUrl, Path target, Path temp,
+                                    String sha1, String sha256, boolean manifestFallback)
             throws IOException {
         Files.deleteIfExists(temp);
         MessageDigest sha1Digest = digest("SHA-1");
         MessageDigest sha256Digest = digest("SHA-256");
-        try {
-            URLConnection connection = open(url, Collections.<String, String>emptyMap(), false);
-            // 服务端强行压缩时长度是压缩后的，进度按"未知总长"显示，免得百分比超 100
-            long total = isGzip(connection.getContentEncoding()) ? -1 : connection.getContentLengthLong();
-            long done = 0;
-            long lastDone = 0;
-            long lastTime = System.nanoTime();
-            try (InputStream input = body(connection);
-                 OutputStream output = Files.newOutputStream(temp)) {
-                byte[] buffer = new byte[64 * 1024];
-                int read;
-                while ((read = input.read(buffer)) >= 0) {
-                    // 每读一块就查一次：取消要立刻停，暂停要立刻停住（不再等 1MB 边界）
-                    Cancels.check();
-                    output.write(buffer, 0, read);
-                    if (!sha1.isEmpty()) {
-                        sha1Digest.update(buffer, 0, read);
-                    }
-                    if (!sha256.isEmpty()) {
-                        sha256Digest.update(buffer, 0, read);
-                    }
-                    done += read;
-                    long now = System.nanoTime();
-                    if (!quiet && now - lastTime >= REPORT_INTERVAL) {
-                        report(target, done, total, done - lastDone, now - lastTime);
-                        lastDone = done;
-                        lastTime = now;
-                    }
+        long total = entry.size;
+        long done = 0;
+        long lastDone = 0;
+        long lastTime = System.nanoTime();
+        try (OutputStream output = Files.newOutputStream(temp)) {
+            for (ChunkIndex.Part part : entry.parts) {
+                // 一片一个请求，取消与暂停都在片边界上立刻生效
+                Cancels.check();
+                String partUrl = entry.owner().partUrl(candidateUrl, entry, part.number);
+                if (partUrl.isEmpty()) {
+                    throw new IOException(Text.of(Msg.CHUNK_LAYOUT_UNAVAILABLE) + candidateUrl);
+                }
+                byte[] data = readPart(partUrl, part);
+                output.write(data);
+                if (!sha1.isEmpty()) {
+                    sha1Digest.update(data);
+                }
+                if (!sha256.isEmpty()) {
+                    sha256Digest.update(data);
+                }
+                done += data.length;
+                long now = System.nanoTime();
+                if (!quiet && now - lastTime >= REPORT_INTERVAL) {
+                    report(target, done, total, done - lastDone, now - lastTime);
+                    lastDone = done;
+                    lastTime = now;
                 }
             }
-            if (!sha1.isEmpty() && !hex(sha1Digest.digest()).equalsIgnoreCase(sha1)) {
-                throw new VerifyException(Text.of(Msg.SHA1_MISMATCH) + target);
-            }
-            if (!sha256.isEmpty() && !hex(sha256Digest.digest()).equalsIgnoreCase(sha256)) {
-                throw new VerifyException(Text.of(Msg.SHA256_MISMATCH) + target);
-            }
+        }
+        if (!sha1.isEmpty() && !hex(sha1Digest.digest()).equalsIgnoreCase(sha1)) {
+            throw new VerifyException(Text.of(Msg.SHA1_MISMATCH) + target);
+        }
+        if (!sha256.isEmpty() && !hex(sha256Digest.digest()).equalsIgnoreCase(sha256)) {
+            throw new VerifyException(Text.of(Msg.SHA256_MISMATCH) + target);
+        }
+        try {
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+        if (manifestFallback) {
+            mirrorMisses.incrementAndGet();
+        }
+        if (!quiet) {
+            Log.info("[down] " + target);
+        }
+        return true;
+    }
+
+    /**
+     * 取一片；429 与瞬时 I/O 对同一片至多补试一次，长度或哈希不符换候选。
+     *
+     * @param url 片地址
+     * @param part 片描述
+     * @return 片内容
+     */
+    private byte[] readPart(String url, ChunkIndex.Part part) throws IOException {
+        IOException last = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
             try {
-                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+                return readPartOnce(url, part);
+            } catch (IOException e) {
+                if (attempt > 0 || e instanceof VerifyException) {
+                    throw e;
+                }
+                last = e;
+                if (!quiet) {
+                    Log.info(Text.of(Msg.CHUNK_PART_RETRY, part.number, Log.describe(e)));
+                }
+                sleep(1000L);
             }
-            if (!quiet) {
-                Log.info("[down] " + target);
+        }
+        throw last == null ? new IOException(Text.of(Msg.DOWNLOAD_FAILED)) : last;
+    }
+
+    /**
+     * 取一片并校验长度与 SHA-256。
+     *
+     * @param url 片地址
+     * @param part 片描述
+     * @return 片内容
+     */
+    private static byte[] readPartOnce(String url, ChunkIndex.Part part) throws IOException {
+        URLConnection connection = open(url, Collections.<String, String>emptyMap(), false);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(
+                (int) Math.min(part.size, 1024L * 1024L));
+        try (InputStream input = body(connection)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = input.read(buffer)) >= 0) {
+                Cancels.check();
+                if (out.size() + (long) read > part.size) {
+                    throw new VerifyException(Text.of(Msg.CHUNK_PART_MISMATCH, url, "超长"));
+                }
+                out.write(buffer, 0, read);
             }
-            return true;
-        } finally {
+        }
+        if (out.size() != part.size) {
+            throw new VerifyException(Text.of(Msg.CHUNK_PART_MISMATCH, url, "截断"));
+        }
+        byte[] data = out.toByteArray();
+        if (!hex(digest("SHA-256").digest(data)).equalsIgnoreCase(part.sha256)) {
+            throw new VerifyException(Text.of(Msg.CHUNK_PART_MISMATCH, url, "哈希不符"));
+        }
+        return data;
+    }
+
+    /**
+     * 一段字节的 SHA-1，用于核对分片索引里的清单指纹。
+     *
+     * @param data 字节
+     * @return 小写 SHA-1
+     */
+    public static String sha1(byte[] data) {
+        return hex(digest("SHA-1").digest(data));
+    }
+
+    /**
+     * 从一个地址下载一次；回落到清单地址时记一笔，收尾时汇总。
+     *
+     * @param url 下载地址
+     * @param target 落盘位置
+     * @param temp 临时文件
+     * @param sha1 期望 SHA1
+     * @param sha256 期望 SHA256
+     * @param manifestFallback 是否已回落到清单地址
+     * @return 真的下载了返回 true
+     */
+    private boolean downloadFrom(String url, Path target, Path temp, String sha1, String sha256,
+                                 boolean manifestFallback) throws IOException {
+        // 断点续传：本地已经有 .part 就带 Range 从断点接着下，服务端不支持时整份重来
+        long offset = Files.isRegularFile(temp) ? Files.size(temp) : 0;
+        URLConnection connection = openDownload(url, offset);
+        boolean append = false;
+        long total = -1;
+        if (connection instanceof HttpURLConnection) {
+            HttpURLConnection http = (HttpURLConnection) connection;
+            int code = http.getResponseCode();
+            if (code == 416) {
+                // 本地 .part 已经不比远端小（上次写满但没来得及校验）：作废重下
+                http.disconnect();
+                Files.deleteIfExists(temp);
+                offset = 0;
+                connection = openDownload(url, 0);
+                http = (HttpURLConnection) connection;
+                code = http.getResponseCode();
+            }
+            if (code == HttpURLConnection.HTTP_PARTIAL) {
+                append = offset > 0;
+                long remaining = http.getContentLengthLong();
+                total = remaining > 0 ? offset + remaining : -1;
+            } else if (code == HttpURLConnection.HTTP_OK) {
+                // 服务端不支持 Range，或本来就是从头下
+                append = false;
+                total = http.getContentLengthLong();
+            } else {
+                throw new IOException("HTTP " + code + ": " + url);
+            }
+        }
+        if (!append && offset > 0) {
             Files.deleteIfExists(temp);
+            offset = 0;
+        }
+        MessageDigest sha1Digest = digest("SHA-1");
+        MessageDigest sha256Digest = digest("SHA-256");
+        if (append && offset > 0) {
+            // 续传时先把已有的一段喂给摘要，最后才能核对整件哈希
+            updateDigests(temp, sha1Digest, sha256Digest);
+        }
+        long done = append && offset > 0 ? offset : 0;
+        long lastDone = done;
+        long lastTime = System.nanoTime();
+        try (InputStream input = body(connection);
+             OutputStream output = append && offset > 0
+                     ? Files.newOutputStream(temp, StandardOpenOption.APPEND)
+                     : Files.newOutputStream(temp, StandardOpenOption.CREATE,
+                             StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = input.read(buffer)) >= 0) {
+                // 每读一块就查一次：取消要立刻停，暂停要立刻停住（不再等 1MB 边界）
+                Cancels.check();
+                output.write(buffer, 0, read);
+                if (!sha1.isEmpty()) {
+                    sha1Digest.update(buffer, 0, read);
+                }
+                if (!sha256.isEmpty()) {
+                    sha256Digest.update(buffer, 0, read);
+                }
+                done += read;
+                long now = System.nanoTime();
+                if (!quiet && now - lastTime >= REPORT_INTERVAL) {
+                    report(target, done, total, done - lastDone, now - lastTime);
+                    lastDone = done;
+                    lastTime = now;
+                }
+            }
+        }
+        if (!sha1.isEmpty() && !hex(sha1Digest.digest()).equalsIgnoreCase(sha1)) {
+            // 内容已经下全但对不上：留着只会让下次继续错误续传
+            Files.deleteIfExists(temp);
+            throw new VerifyException(Text.of(Msg.SHA1_MISMATCH) + target);
+        }
+        if (!sha256.isEmpty() && !hex(sha256Digest.digest()).equalsIgnoreCase(sha256)) {
+            Files.deleteIfExists(temp);
+            throw new VerifyException(Text.of(Msg.SHA256_MISMATCH) + target);
+        }
+        try {
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+        if (manifestFallback) {
+            mirrorMisses.incrementAndGet();
+        }
+        if (!quiet) {
+            Log.info("[down] " + target);
+        }
+        return true;
+    }
+
+    /**
+     * 打开一个文件下载连接；给了断点就带 Range 头，状态码交给调用方判断。
+     *
+     * @param text 地址
+     * @param offset 已下载字节数；0 表示从头下
+     * @return 连接
+     * @throws IOException 地址非法时
+     */
+    private static URLConnection openDownload(String text, long offset) throws IOException {
+        URL url;
+        try {
+            url = new URL(text);
+        } catch (IOException e) {
+            throw new IOException(Text.of(Msg.INVALID_DOWNLOAD_URL) + text, e);
+        }
+        URLConnection connection = url.openConnection();
+        connection.setConnectTimeout((int) CONNECT_TIMEOUT);
+        connection.setReadTimeout((int) READ_TIMEOUT);
+        connection.setRequestProperty("User-Agent", "MML-ServerSync/" + Main.VERSION);
+        if (offset > 0) {
+            connection.setRequestProperty("Range", "bytes=" + offset + "-");
+        }
+        if (connection instanceof HttpURLConnection) {
+            ((HttpURLConnection) connection).setInstanceFollowRedirects(true);
+        }
+        return connection;
+    }
+
+    /**
+     * 把已有的下载片段喂进摘要，用于续传后的整件校验。
+     *
+     * @param file 已下载的 .part
+     * @param sha1Digest SHA1 摘要
+     * @param sha256Digest SHA256 摘要
+     */
+    private static void updateDigests(Path file, MessageDigest sha1Digest,
+                                      MessageDigest sha256Digest) throws IOException {
+        try (InputStream input = Files.newInputStream(file)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = input.read(buffer)) >= 0) {
+                sha1Digest.update(buffer, 0, read);
+                sha256Digest.update(buffer, 0, read);
+            }
         }
     }
 
@@ -359,13 +873,13 @@ public final class Downloader {
         long started = System.nanoTime();
         byte[] data;
         try {
-            data = readBody(url, safe, listener, verbose, true);
+            data = readBody(url, safe, listener, verbose, true, manifestConnectMs, manifestReadMs);
         } catch (ZipException e) {
             // 头里写了 gzip、内容却不是：按未压缩再取一次
             if (verbose) {
                 Log.info(Text.of(Msg.GZIP_BODY_INVALID_RETRYING_WITHOUT_COMPRESSION, url));
             }
-            data = readBody(url, safe, listener, verbose, false);
+            data = readBody(url, safe, listener, verbose, false, manifestConnectMs, manifestReadMs);
         }
         if (verbose) {
             Log.info(Text.of(Msg.DOWNLOADER_JSON_FETCHED, data.length, seconds(started), url));
@@ -381,12 +895,15 @@ public final class Downloader {
      * @param listener 进度回调（可空）
      * @param verbose 是否打日志
      * @param gzip 是否请求压缩
+     * @param connectMs 连接超时
+     * @param readMs 单次读超时
      * @return 响应体
      */
     private static byte[] readBody(String url, Map<String, String> headers,
-                                   FetchListener listener, boolean verbose, boolean gzip)
+                                   FetchListener listener, boolean verbose, boolean gzip,
+                                   long connectMs, long readMs)
             throws IOException {
-        URLConnection connection = open(url, headers, gzip);
+        URLConnection connection = open(url, headers, gzip, connectMs, readMs);
         long transferTotal = connection.getContentLengthLong();
         boolean compressed = isGzip(connection.getContentEncoding());
         if (verbose && transferTotal > 0) {
@@ -459,6 +976,22 @@ public final class Downloader {
      */
     private static URLConnection open(String text, Map<String, String> headers, boolean gzip)
             throws IOException {
+        return open(text, headers, gzip, CONNECT_TIMEOUT, READ_TIMEOUT);
+    }
+
+    /**
+     * 打开连接，超时由调用方给定。
+     *
+     * @param text 地址
+     * @param headers 附加请求头
+     * @param gzip 是否请求压缩传输
+     * @param connectMs 连接超时
+     * @param readMs 单次读超时
+     * @return 连接
+     */
+    private static URLConnection open(String text, Map<String, String> headers, boolean gzip,
+                                      long connectMs, long readMs)
+            throws IOException {
         URL url;
         try {
             url = new URL(text);
@@ -466,9 +999,9 @@ public final class Downloader {
             throw new IOException(Text.of(Msg.INVALID_DOWNLOAD_URL) + text, e);
         }
         URLConnection connection = url.openConnection();
-        connection.setConnectTimeout(20000);
+        connection.setConnectTimeout((int) Math.min(Integer.MAX_VALUE, Math.max(1000L, connectMs)));
         // 单次 read 的上限；只要一直有字节进来就不会触发，慢速线路靠上面的进度日志看动静
-        connection.setReadTimeout(120000);
+        connection.setReadTimeout((int) Math.min(Integer.MAX_VALUE, Math.max(1000L, readMs)));
         if (gzip) {
             connection.setRequestProperty("Accept-Encoding", "gzip");
         }

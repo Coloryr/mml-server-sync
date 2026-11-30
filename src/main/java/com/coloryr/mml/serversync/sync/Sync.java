@@ -47,9 +47,9 @@ import com.coloryr.mml.serversync.util.Text;
 /** 一次服务器实例更新。 */
 public final class Sync {
     /** 禁用后缀：与 MMC / HMCL 一致 */
-    private static final String DISABLED_SUFFIX = SyncRules.DISABLED_SUFFIX;
+    private static final String DISABLED_SUFFIX = ".disabled";
     /** 旧版禁用后缀，读取时仍认 */
-    private static final String LEGACY_DISABLE_SUFFIX = SyncRules.LEGACY_DISABLE_SUFFIX;
+    private static final String LEGACY_DISABLE_SUFFIX = ".disable";
 
     private final Options options;
     private final Downloader downloader;
@@ -59,24 +59,29 @@ public final class Sync {
 
     /** 远程清单，解析完成后供「自选模组」弹窗即时组装行数据 */
     private volatile Manifest manifest;
+    /** 本轮 server_info.json：包名、版本、清单 SHA-1 都在这里；取不到时为空 */
+    private InfoFile serverInfo = InfoFile.EMPTY;
     /** 自选模组的上次选择状态 */
     private OptionalState.Loaded optionalState = new OptionalState.Loaded(true);
     /** 本次的自选模组勾选：路径 → 是否下载/更新；事件线程（弹窗）与同步线程都会读写 */
     private final Map<String, Boolean> selections = new ConcurrentHashMap<>();
-    /** 发布端写的自选模组简介：路径 → 文字；取不到时为空 */
-    private Map<String, String> optionalNotes = Collections.emptyMap();
     /** 打开中的自选模组弹窗；玩家确认后清空 */
     private final AtomicReference<PendingChoice> pendingDialog = new AtomicReference<>();
     /** 本轮最近一次确认过的弹窗结果；弹窗线程写入，收尾时读取，null 表示还没有玩家确认过 */
     private volatile OptionalModsDialog.Result lastChoice;
     /** 玩家是否勾过「以后不再显示」：没勾时每次启动都弹窗，勾了只在有新增或变化时弹 */
     private boolean promptSuppressed;
-    /** 本轮由发布端删除列表纳入的路径，用于区分「废弃删除」与「旧清单差异删除」 */
-    private final Set<String> retiredPaths = new HashSet<>();
-    /** 本轮的同步规则（删除列表与屏蔽规则）；未读到旁文件时为空规则 */
-    private SyncRules rules = SyncRules.empty();
-    /** 旁文件读取失败时本轮不执行删除。 */
-    private boolean rulesAvailable = true;
+    /** 一次更新规则里的路径：不在主清单里，也不参与普通比对、改名与删除 */
+    private final Set<String> oncePaths = new HashSet<>();
+    /** 本轮要应用的一次更新文件；这些条目已被移出主清单，下载任务由它们单独组装 */
+    private final List<PendingOnce> pendingOnce = new ArrayList<>();
+    /**
+     * 上次同步时处于启用状态的自选模组身份（项目编号，缺编号时是路径）。
+     *
+     * 与 MML 的 kept_enabled 一致：发布端换了文件名时，玩家启用着的仍装成启用；
+     * 没启用过的（含玩家停用的）按自选规则装成 .disabled。
+     */
+    private final Set<String> keptEnabled = new HashSet<>();
 
     public Sync(Options options, Progress ui) {
         this.options = options;
@@ -128,23 +133,27 @@ public final class Sync {
         Manifest current;
         // 「以后不再显示」的标记先读：两条不下载任何文件的提前返回也要按它决定弹不弹
         promptSuppressed = OptionalState.promptSuppressed(options.stateDir);
+        downloader.manifestTimeout(options.sourceTimeoutMs, options.sourceTimeoutMs);
         try {
-            manifestUrl = toUrl(options.manifest);
-            ui.stage(Text.of(Msg.FETCHING_MANIFEST_FINGERPRINT));
-            // 先比清单指纹：发布目录里有 server.json.sha1 且没变时，整份清单都不用下
-            if (!options.force && manifestUnchanged(manifestUrl)) {
+            List<String> candidates = manifestCandidates();
+            ManifestHit hit = acquireManifest(candidates);
+            manifestUrl = hit.url;
+            serverInfo = hit.info;
+            if (hit.unchanged) {
+                // 清单没下载：用本地那份取下载源，补勾自选模组时照样能走镜像
+                Manifest localManifest = loadLocalManifestQuiet();
+                if (localManifest != null) {
+                    downloader.configureMirrors(mergedMirrors(localManifest), manifestUrl);
+                }
                 String summary = Text.of(Msg.MANIFEST_UNCHANGED_SKIPPING_SYNC);
-                // 指纹一致说明本地副本与远端字节相同，弹窗直接拿本地的组装，不重下整份清单
+                // 字节一致说明本地副本与远端相同，弹窗直接拿本地的组装
                 String prompted = promptFromLocalManifest(manifestUrl);
                 return prompted == null ? summary : prompted;
             }
-            ui.stage(Text.of(Msg.DOWNLOADING_MANIFEST));
-            // 清单可能要下几十秒：进度条转不确定状态，接收进度回传到窗口
-            ui.total(0);
-            data = downloader.fetch(manifestUrl, null, (done, total) -> ui.step(0, total > 0
-                    ? Text.of(Msg.MANIFEST_PROGRESS_TOTAL, mb(done), mb(total))
-                    : Text.of(Msg.MANIFEST_PROGRESS, mb(done))));
-            current = Manifest.parse(data);
+            // 下载源：路径结构与清单的发布目录一致，取不到就回落到清单里的原地址
+            downloader.configureMirrors(mergedMirrors(hit.manifest), manifestUrl);
+            data = hit.data;
+            current = hit.manifest;
             current.resolveUrls(manifestUrl);
         } catch (IOException e) {
             // 清单没拉到等于一个文件都没动：游戏模式只记日志，别让服务器掉线锁死启动
@@ -156,16 +165,16 @@ public final class Sync {
             return Text.of(Msg.MANIFEST_FETCH_FAILED_SYNC_SKIPPED);
         }
         manifest = current;
-        ui.title((current.name.isEmpty() ? Text.of(Msg.SERVER_INSTANCE) : current.name)
-                + " · " + packVersionOf(current));
+        ui.title(displayName(current) + " · " + currentVersion(current));
 
-        List<Manifest.FileEntry> changedOptionals = prepareOptionals(current);
+        // 旧清单先读：自选模组的勾选要按项目身份从旧路径继承，否则换名后被当成新条目
+        Manifest old = loadLocalManifest();
+        List<Manifest.FileEntry> changedOptionals = prepareOptionals(current, old);
 
         // 「自选模组」入口常驻：清单就绪即可点，弹窗按当前状态即时组装。
         // 按钮按文字在窗口树里定位后直接挂监听：从 update/ 包运行时类加载器分裂，
         // 无法用具体窗口类型接线，扫描方式两种运行形态通用。
         if (canAsk()) {
-            optionalNotes = fetchOptionalNotes(manifestUrl);
             JButton button = findOptionalButton();
             if (button != null) {
                 button.setEnabled(true);
@@ -173,18 +182,19 @@ public final class Sync {
             }
         }
 
-        Manifest old = loadLocalManifest();
         if (old == null) {
-            info(Text.of(Msg.NO_LOCAL_RECORD_VERSION, packVersionOf(current)));
+            info(Text.of(Msg.NO_LOCAL_RECORD_VERSION, currentVersion(current)));
         } else {
-            info(Text.of(Msg.LOCAL_REMOTE_VERSION, packVersionOf(old), packVersionOf(current)));
+            info(Text.of(Msg.LOCAL_REMOTE_VERSION, packVersionOf(old), currentVersion(current)));
         }
+        // 删旧文件之前先记下玩家启用着的自选模组：换文件名时按它延续启用状态
+        rememberEnabledOptionals(old);
         // 清单指纹已经在这之前比过：指纹变了就按新清单同步，不再用 PackVersion 短路。
         // 与 MML 的原生行为对齐，发布端改了清单内容但忘记递增版本号时也能收敛。
         // 指纹命中的快速路径在 manifestUnchanged() 里已经返回。
 
-        // 两条提前返回都不读旁文件：删除列表与屏蔽规则只在真正执行同步时生效
-        rules = fetchSyncRules(manifestUrl);
+        // 一次更新的条目不在主清单里，按清单里的 Sync.UpdateOnce 自己算下载计划
+        prepareUpdateOnce(current, old);
 
         ui.stage(Text.of(Msg.CHECKING_LOCAL_FILES));
         validate(current);
@@ -208,6 +218,10 @@ public final class Sync {
         if (options.dryRun) {
             printOptionalPlan(current);
             printPlan(current, old, removedFiles, removedDirs);
+            // 一次更新只报个数：与普通条目一样，dry-run 不登记也不下载
+            if (!pendingOnce.isEmpty()) {
+                info(Text.of(Msg.PLAN_UPDATE_ONCE, pendingOnce.size()));
+            }
             return Text.of(Msg.PLAN_ONLY_NO_FILES_CHANGED);
         }
         Cancels.check();
@@ -221,9 +235,13 @@ public final class Sync {
         // 下载计划必须用最终勾选：弹窗是异步打开的，先在这里等玩家确认，
         // 否则没勾的模组可能已经在后台被下载了。
         applyOptionalChoices(current);
+        // 弹窗可能改了自选选择：一次更新条目不进弹窗，按最终选择重新定位落盘名
+        retargetPendingOnce();
 
         boolean needBase = current.base != null && (old == null || old.base == null);
         List<PlannedFile> files = changedFiles(current, selfJar);
+        // 分片信息随清单一起下发，没有待下载文件时也用不到
+        ChunkIndex chunks = current.sync.chunks;
         List<ArchivePlan> archives = archivePlans(old, current, removedDirs);
         int archiveCount = 0;
         for (ArchivePlan plan : archives) {
@@ -231,8 +249,9 @@ public final class Sync {
                 archiveCount++;
             }
         }
-        int total = files.size() + archiveCount + (needBase ? 1 : 0);
-        info(Text.of(Msg.NEED_TO_HANDLE_ITEMS, total, files.size(), archiveCount, needBase ? 1 : 0));
+        int total = files.size() + pendingOnce.size() + archiveCount + (needBase ? 1 : 0);
+        info(Text.of(Msg.NEED_TO_HANDLE_ITEMS, total, files.size() + pendingOnce.size(),
+                archiveCount, needBase ? 1 : 0));
         // 下载一步、解压一步，进度条按两步走
         ui.total(total + archiveCount + (needBase ? 1 : 0));
 
@@ -242,12 +261,19 @@ public final class Sync {
         if (needBase) {
             Manifest.BaseEntry base = current.base;
             baseTemp = tempDir.resolve(safeName(base.file));
-            tasks.add(new DownloadTask(base.url, baseTemp, base.sha1, base.sha256, null));
+            tasks.add(new DownloadTask(base.url, baseTemp, base.sha1, base.sha256, null, null));
         }
 
         for (PlannedFile planned : files) {
+            ChunkIndex.Entry chunk = chunks == null ? null : chunks.entry(planned.item.path);
             tasks.add(new DownloadTask(null, planned.target, planned.item.sha1, planned.item.sha256,
-                    planned.item));
+                    planned.item, chunk));
+        }
+
+        // 一次更新条目不在主清单里，分片索引也过滤掉了它们，这里按整件下发
+        for (PendingOnce once : pendingOnce) {
+            tasks.add(new DownloadTask(null, once.target, once.rule.sha1, once.rule.sha256,
+                    once.item, null));
         }
 
         List<ArchivePlan> downloaded = new ArrayList<>();
@@ -256,12 +282,17 @@ public final class Sync {
             if (plan.skip) {
                 continue;
             }
+            // 删除条目没有压缩包：不下载，直接进执行列表
+            if (plan.item.action.isDelete()) {
+                downloaded.add(new ArchivePlan(plan.item, null, false));
+                continue;
+            }
             String url = plan.item.url.trim();
             if (url.isEmpty()) {
                 throw new IOException(Text.of(Msg.CONFIG_ARCHIVE_HAS_NO_DOWNLOAD_URL) + plan.item.file);
             }
             Path temp = tempDir.resolve("archive-" + (archiveIndex++) + "-" + safeName(plan.item.file));
-            tasks.add(new DownloadTask(url, temp, plan.item.sha1, plan.item.sha256, null));
+            tasks.add(new DownloadTask(url, temp, plan.item.sha1, plan.item.sha256, null, null));
             downloaded.add(new ArchivePlan(plan.item, temp, false));
         }
 
@@ -271,7 +302,7 @@ public final class Sync {
         if (baseTemp != null) {
             Cancels.check();
             ui.stage(Text.of(Msg.EXTRACTING_BASE_PACK));
-            Fs.extractZip(baseTemp, options.baseDir, true);
+            Fs.extractArchive(baseTemp, options.baseDir, true, null);
             Files.deleteIfExists(baseTemp);
             info(Text.of(Msg.BASE_EXTRACTED_TO, options.baseDir));
             ui.step(++done, current.base.file);
@@ -284,20 +315,20 @@ public final class Sync {
         for (ArchivePlan plan : downloaded) {
             Cancels.check();
             Path target = Fs.resolveSafe(options.gameDir, plan.item.dir);
-            if (plan.item.deleteOld && Fs.isEmptyZip(plan.temp)) {
+            if (plan.item.action.isDelete()) {
+                applyArchiveDelete(plan.item, target);
+                ui.step(++done, plan.item.dir);
+                continue;
+            }
+            if (plan.item.deleteOld && Fs.isEmptyArchive(plan.temp)) {
                 // 空包 + 覆盖 = 显式删除该目录（发布端用它替代「删条目」）。
-                // 启用屏蔽规则时整目录删除无法保证「屏蔽项不动」，按约定不执行。
-                if (canRemoveDirectory(plan.item.dir)) {
-                    Fs.deleteDirectory(target);
-                    info(Text.of(Msg.EMPTY_ARCHIVE_REMOVES_DIR, plan.item.dir));
-                }
+                Fs.deleteToTrash(target);
+                info(Text.of(Msg.EMPTY_ARCHIVE_REMOVES_DIR, plan.item.dir));
             } else {
                 if (plan.item.deleteOld) {
                     clearArchiveDirectory(plan.item.dir, target);
                 }
-                // 归档里的条目同样不能覆盖屏蔽项：整目录覆盖时也要让屏蔽规则生效
-                Fs.extractZip(plan.temp, target, false,
-                        name -> rules.isIgnored(plan.item.dir + "/" + name));
+                Fs.extractArchive(plan.temp, target, false, null);
                 info(Text.of(Msg.EXTRACTING_CONFIG_TARGET, plan.item.dir));
             }
             Files.deleteIfExists(plan.temp);
@@ -310,9 +341,15 @@ public final class Sync {
         cleanupReplacedOptionals(old, current);
 
         ui.stage(Text.of(Msg.SAVING_STATE));
-        saveState(data);
+        // 唯一落盘：server.json 换成新清单，旧的那份留成 server.json.old
+        saveInstanceManifest(data);
         OptionalState.save(options.stateDir, OptionalState.entries(selections, hashesOf(current)));
-        return Text.of(Msg.SYNC_COMPLETE_VERSION, current.packVersion);
+        // 镜像命中率：全走镜像时不打，免得每轮多一行噪声
+        int mirrorMisses = downloader.mirrorMisses();
+        if (mirrorMisses > 0) {
+            info(Text.of(Msg.MIRROR_MISS_SUMMARY, mirrorMisses));
+        }
+        return Text.of(Msg.SYNC_COMPLETE_VERSION, currentVersion(current));
     }
 
     /**
@@ -345,7 +382,7 @@ public final class Sync {
      * @param current 新清单
      */
     private void cleanupReplacedOptionals(Manifest old, Manifest current) throws IOException {
-        if (old == null || options.noDelete || !rulesAvailable) {
+        if (old == null || options.noDelete) {
             return;
         }
         Map<String, Manifest.FileEntry> byIdentity = new HashMap<>();
@@ -366,13 +403,12 @@ public final class Sync {
             Manifest.FileEntry replacement = byIdentity.get(item.identity());
             if (replacement == null || !replacement.optional
                     || replacement.path.equals(item.path)
-                    || !Boolean.TRUE.equals(selections.get(replacement.path))
-                    || rules.isIgnored(replacement.path)) {
+                    || !Boolean.TRUE.equals(selections.get(replacement.path))) {
                 continue;
             }
             String key = Fs.pathKey(item.path);
             if (key.isEmpty() || live.contains(key) || key.equals(selfKey)
-                    || rules.isIgnored(item.path) || insideArchive(key, archiveDirs)) {
+                    || insideArchive(key, archiveDirs)) {
                 continue;
             }
             Path target = safeRemovalTarget(item.path);
@@ -450,9 +486,22 @@ public final class Sync {
      */
     private void downloadSelectedOptionals(Manifest current) throws IOException {
         List<DownloadTask> tasks = new ArrayList<>();
+        // 这条快速路径不走主流程，启用状态要现算：与 MML 的 kept_enabled 同义
+        Manifest local = loadLocalManifest();
+        Set<String> enabledBefore = new HashSet<>();
+        if (local != null) {
+            for (Manifest.FileEntry row : local.files) {
+                if (!row.optional) {
+                    continue;
+                }
+                Path old = existingVariantQuiet(row.path);
+                if (old != null && !isDisabled(old)) {
+                    enabledBefore.add(row.identity());
+                }
+            }
+        }
         for (Manifest.FileEntry item : current.files) {
-            if (!item.optional || rules.isIgnored(item.path)
-                    || !Boolean.TRUE.equals(selections.get(item.path))) {
+            if (!item.optional || !Boolean.TRUE.equals(selections.get(item.path))) {
                 continue;
             }
             Path target = Fs.resolveSafe(options.gameDir, item.path);
@@ -460,9 +509,10 @@ public final class Sync {
             if (existing != null && Downloader.matches(existing, item.sha1, item.sha256)) {
                 continue;
             }
-            // 有旧文件就沿用原名，别把玩家停用中的模组改回启用
-            tasks.add(new DownloadTask(null, existing == null ? target : existing,
-                    item.sha1, item.sha256, item));
+            // 已有文件沿用原名；本地没有时按上次是否启用决定，首次安装装成禁用
+            tasks.add(new DownloadTask(null,
+                    optionalInstallPath(item, target, existing, enabledBefore.contains(item.identity())),
+                    item.sha1, item.sha256, item, null));
         }
         if (tasks.isEmpty()) {
             return;
@@ -520,21 +570,86 @@ public final class Sync {
     }
 
     /**
+     * 记下上次同步时处于启用状态的自选模组身份。
+     *
+     * 与 MML 的 kept_enabled 同义：发布端换了文件名、本地又没有新路径的文件时，
+     * 只有"上次启用着"的条目才装成启用，其余（含玩家停用的）装成 `.disabled`。
+     *
+     * @param old 旧清单；首次同步时为 null
+     */
+    private void rememberEnabledOptionals(Manifest old) {
+        keptEnabled.clear();
+        if (old == null) {
+            return;
+        }
+        for (Manifest.FileEntry item : old.files) {
+            if (!item.optional) {
+                continue;
+            }
+            Path existing = existingVariantQuiet(item.path);
+            if (existing != null && !isDisabled(existing)) {
+                keptEnabled.add(item.identity());
+            }
+        }
+    }
+
+    /**
+     * 自选模组该落到哪个文件名：已存在就沿用，否则按「上次是否启用」决定。
+     *
+     * @param item 清单条目
+     * @param target 清单里的目标路径
+     * @param existing 本地已有文件（含禁用副本）；没有时 null
+     * @param enabledBefore 该条目的身份上次是否处于启用状态
+     * @return 实际落盘路径
+     */
+    private static Path optionalInstallPath(Manifest.FileEntry item, Path target, Path existing,
+                                            boolean enabledBefore) {
+        if (existing != null) {
+            return existing;
+        }
+        // 与 MML 一致：首次安装的自选模组装成禁用；上次启用过的（可能换了文件名）仍装成启用
+        return enabledBefore ? target : withSuffix(target, DISABLED_SUFFIX);
+    }
+
+    /**
      * 读清单里的可选条目与上次的选择，填好本次的勾选
      *
      * @return 新增或内容有变化的可选条目；非空说明清单这边动过自选模组
      */
-    private List<Manifest.FileEntry> prepareOptionals(Manifest current) {
+    private List<Manifest.FileEntry> prepareOptionals(Manifest current, Manifest old) {
         OptionalState.Loaded state = OptionalState.load(options.stateDir);
         optionalState = state;
+        // MML 把「这次不更新」记在实例的 gui_setting.json 里：读过来当成本次的选择，
+        // 换启动器时玩家的跳过不会被重新问一遍
+        Set<String> mmlSkipped = mmlSkippedPaths();
+        if (!mmlSkipped.isEmpty()) {
+            info(Text.of(Msg.MML_SKIP_RECORD_USED, mmlSkipped.size()));
+        }
         List<Manifest.FileEntry> changed = new ArrayList<>();
         for (Manifest.FileEntry item : current.files) {
             if (!item.optional) {
                 continue;
             }
             Boolean recorded = state.selected(item.path);
+            if (recorded == null && old != null) {
+                // 同一项目换了文件名：沿用旧路径下的选择，别把玩家勾过 / 停用的条目当成新条目
+                for (Manifest.FileEntry row : old.files) {
+                    if (!row.optional || !row.identity().equals(item.identity())) {
+                        continue;
+                    }
+                    recorded = state.selected(row.path);
+                    if (recorded == null) {
+                        recorded = state.inherited(row.path);
+                    }
+                    break;
+                }
+            }
+            if (recorded == null && mmlSkipped.contains(Fs.pathKey(item.path))) {
+                // MML 那边上次跳过的条目：本次按未勾选处理，本地旧文件留着
+                recorded = Boolean.FALSE;
+            }
             if (recorded == null) {
-                // 换版本的同一模组路径变了：沿用同族上一次的选择，别把玩家的停用改成启用
+                // 没换文件名但同族（方括号标签）变了：沿用同族上一次的选择
                 recorded = state.inherited(item.path);
             }
             boolean selected;
@@ -551,6 +666,41 @@ public final class Sync {
             }
         }
         return changed;
+    }
+
+    /**
+     * 读 MML 实例 `gui_setting.json` 里的跳过记录。
+     *
+     * 只看 `ServerPack.Skipped[].File`，忽略 `Kept`：本工具按新清单路径判断这次下不下，
+     * 旧文件在本地与否由现有的「已有文件沿用原名」处理。文件不存在或读不懂时返回空表。
+     *
+     * @return 被跳过的清单路径（规范化键）
+     */
+    private Set<String> mmlSkippedPaths() {
+        Set<String> out = new HashSet<>();
+        Path file = options.baseDir.resolve("gui_setting.json");
+        if (!Files.isRegularFile(file)) {
+            return out;
+        }
+        try {
+            Map<String, Object> root = Json.map(Json.parse(Files.readAllBytes(file)));
+            Map<String, Object> pack = root == null ? null : Json.map(root.get("ServerPack"));
+            List<Object> list = pack == null ? null : Json.list(pack.get("Skipped"));
+            if (list == null) {
+                return out;
+            }
+            for (Object raw : list) {
+                Map<String, Object> item = Json.map(raw);
+                String path = item == null ? "" : Json.string(item, "File", "file");
+                String key = Fs.pathKey(path);
+                if (!key.isEmpty()) {
+                    out.add(key);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            // 读不懂当没有记录，不影响本次同步
+        }
+        return out;
     }
 
     /**
@@ -598,9 +748,8 @@ public final class Sync {
         if (local == null) {
             return null;
         }
-        ui.title((local.name.isEmpty() ? Text.of(Msg.SERVER_INSTANCE) : local.name)
-                + " · " + packVersionOf(local));
-        List<Manifest.FileEntry> changed = prepareOptionals(local);
+        ui.title(displayName(local) + " · " + currentVersion(local));
+        List<Manifest.FileEntry> changed = prepareOptionals(local, local);
         return promptOnUnchanged(local, changed.size(), manifestUrl);
     }
 
@@ -613,7 +762,6 @@ public final class Sync {
         if (!shouldPrompt(changedCount)) {
             return null;
         }
-        optionalNotes = fetchOptionalNotes(manifestUrl);
         ui.stage(Text.of(Msg.WAITING_FOR_OPTIONAL_MOD_SELECTION));
         PendingChoice pending = openDialog(buildRows(current),
                 promptHeader(changedCount, countOptionals(current)), promptSuppressed);
@@ -662,34 +810,10 @@ public final class Sync {
                 status += isDisabled(existing) ? Text.of(Msg.DISABLED) : Text.of(Msg.ENABLED);
             }
             rows.add(new OptionalModsDialog.Row(item.path, item.fileName(),
-                    optionalNotes.get(item.path), status,
+                    item.text, status,
                     Boolean.TRUE.equals(selections.get(item.path))));
         }
         return rows;
-    }
-
-    /**
-     * 取发布端写的自选模组简介：清单地址加 .notes.json，取不到就是没有
-     *
-     * @param manifestUrl 清单地址
-     * @return 路径 → 简介文字；文件不存在或格式不对时为空表
-     */
-    private Map<String, String> fetchOptionalNotes(String manifestUrl) {
-        try {
-            Map<String, Object> root = Json.map(Json.parse(
-                    downloader.fetchQuiet(manifestUrl + ".notes.json")));
-            Map<String, String> out = new HashMap<>();
-            if (root != null) {
-                for (Map.Entry<String, Object> entry : root.entrySet()) {
-                    if (entry.getValue() instanceof String) {
-                        out.put(entry.getKey(), (String) entry.getValue());
-                    }
-                }
-            }
-            return out;
-        } catch (IOException e) {
-            return new HashMap<>();
-        }
     }
 
     /**
@@ -725,53 +849,154 @@ public final class Sync {
     }
 
     /**
-     * 清单是否没变：先取 `<清单>.sha1`，与本地清单的 SHA1 比
+     * 候选清单源：本地清单里的 `Sync.Sources` + 实例设置的 URL。
      *
-     * @param manifestUrl 清单地址
-     * @return 远端指纹与本地清单一致时返回 true
+     * 清单里自带的源在取到清单后随 `server.json` 一起留在本地，主源挂掉时照样能用；
+     * 实例设置的 URL 首次运行就是唯一入口，之后作为最后兜底。
+     *
+     * @return 去重后的候选，顺序即优先级
      */
-    private boolean manifestUnchanged(String manifestUrl) {
-        if (manifestUrl == null || manifestUrl.isEmpty()) {
-            return false;
+    private List<String> manifestCandidates() {
+        List<String> out = new ArrayList<>();
+        // 命令行 / 属性 / 环境变量给的手动源优先级最高
+        for (String value : options.sources) {
+            String text = value == null ? "" : value.trim();
+            if (!text.isEmpty() && !out.contains(text)) {
+                out.add(text);
+            }
         }
-        String remote = remoteSha1(manifestUrl);
-        if (remote.isEmpty()) {
-            return false;
+        Manifest local = loadLocalManifestQuiet();
+        if (local != null) {
+            for (String url : local.sync.sources) {
+                if (!out.contains(url)) {
+                    out.add(url);
+                }
+            }
         }
-        String local = localManifestSha1();
-        if (local.isEmpty() || !local.equalsIgnoreCase(remote)) {
-            return false;
+        String setting = options.manifest == null ? "" : options.manifest.trim();
+        if (!setting.isEmpty()) {
+            try {
+                String url = toUrl(setting);
+                if (!out.contains(url)) {
+                    out.add(url);
+                }
+            } catch (IOException ignored) {
+                // 设置里的路径非法时跳过，由后续候选兜底
+            }
         }
-        info(Text.of(Msg.MANIFEST_SHA1_UNCHANGED, remote.substring(0, 8)));
-        return true;
+        return out;
     }
 
     /**
-     * 取 `<清单>.sha1`，只认纯哈希；取不到或内容不像哈希时返回空串
+     * 按候选顺序取清单：第一个取得到的源胜出。
+     *
+     * 没有指纹文件，所以每次都下载整份清单；与本地 `server.json` 字节相同时视为没变，
+     * 直接跳过后续同步。某个源不通（DNS、超时、非 2xx、解析失败）就换下一个。
+     *
+     * @param candidates 候选清单源，顺序即优先级
+     * @return 一次清单获取的结果
+     * @throws IOException 所有候选都失败时
+     */
+    private ManifestHit acquireManifest(List<String> candidates) throws IOException {
+        if (candidates.isEmpty()) {
+            throw new IOException(Text.of(Msg.NO_MANIFEST_SOURCE_CONFIGURED));
+        }
+        byte[] local = localManifestBytes();
+        IOException failure = null;
+        int total = candidates.size();
+        int index = 0;
+        for (String candidate : candidates) {
+            index++;
+            String url = candidate;
+            try {
+                url = toUrl(candidate);
+                if (index > 1) {
+                    info(Text.of(Msg.SOURCE_TRYING, index, total, url));
+                }
+                // 先取同目录的 server_info.json：版本号、包名与清单 Sha1 都在这里
+                InfoFile info = fetchInfo(infoUrl(url));
+                if (!options.force && local != null && info.hasSha1()
+                        && info.sha1.equalsIgnoreCase(localManifestSha1())) {
+                    info(Text.of(Msg.MANIFEST_SHA1_UNCHANGED, info.sha1.substring(0, 8)));
+                    return new ManifestHit(url, true, null, null, info);
+                }
+                ui.stage(Text.of(Msg.DOWNLOADING_MANIFEST));
+                ui.total(0);
+                byte[] fetched = downloader.fetch(url, null, (done, size) -> ui.step(0, size > 0
+                        ? Text.of(Msg.MANIFEST_PROGRESS_TOTAL, mb(done), mb(size))
+                        : Text.of(Msg.MANIFEST_PROGRESS, mb(done))));
+                Manifest parsed = Manifest.parse(fetched);
+                if (index > 1) {
+                    info(Text.of(Msg.SOURCE_SELECTED, url));
+                }
+                boolean unchanged = local != null && java.util.Arrays.equals(local, fetched);
+                return new ManifestHit(url, unchanged, fetched, parsed, info);
+            } catch (IOException e) {
+                failure = e;
+                Log.info(Text.of(Msg.SOURCE_FAILED_TRYING_NEXT, url, reasonOf(e)));
+            } catch (RuntimeException e) {
+                failure = new IOException(reasonOf(e), e);
+                Log.info(Text.of(Msg.SOURCE_FAILED_TRYING_NEXT, url, reasonOf(e)));
+            }
+        }
+        throw failure == null ? new IOException(Text.of(Msg.NO_MANIFEST_SOURCE_CONFIGURED)) : failure;
+    }
+
+    /**
+     * 本地 `server.json` 的原始字节；没有时返回 null。
+     *
+     * @return 本地清单字节
+     */
+    /**
+     * 与清单同目录的 server_info.json 地址。
      *
      * @param manifestUrl 清单地址
-     * @return 40 位 SHA1；取不到或内容不像哈希时为空串
+     * @return 信息文件地址；推导不出来时空串
      */
-    private String remoteSha1(String manifestUrl) {
+    private static String infoUrl(String manifestUrl) {
         try {
-            String text = new String(downloader.fetchQuiet(manifestUrl + ".sha1"),
-                    StandardCharsets.UTF_8).trim();
-            int space = text.indexOf(' ');
-            if (space > 0) {
-                // 有些工具会写成 "哈希  文件名"
-                text = text.substring(0, space).trim();
+            java.net.URI uri = java.net.URI.create(manifestUrl);
+            String path = uri.getPath();
+            if (path == null || path.isEmpty()) {
+                return "";
             }
-            return text.matches("[0-9a-fA-F]{40}") ? text : "";
-        } catch (IOException e) {
+            int slash = path.lastIndexOf('/');
+            if (slash < 0 || slash == path.length() - 1) {
+                return "";
+            }
+            java.net.URI replaced = new java.net.URI(uri.getScheme(), uri.getAuthority(),
+                    path.substring(0, slash + 1) + "server_info.json", uri.getQuery(), null);
+            return replaced.toString();
+        } catch (RuntimeException | java.net.URISyntaxException e) {
             return "";
         }
     }
 
-/** 本地清单的 SHA1：状态文件优先，其次基础包目录里的 server.json */
+    /**
+     * 取 server_info.json；取不到或格式不对时返回空值。
+     *
+     * @param url 信息文件地址
+     * @return 解析结果；没有时 {@link InfoFile#EMPTY}
+     */
+    private InfoFile fetchInfo(String url) {
+        if (url.isEmpty()) {
+            return InfoFile.EMPTY;
+        }
+        try {
+            return InfoFile.parse(downloader.fetchQuiet(url));
+        } catch (IOException | RuntimeException e) {
+            return InfoFile.EMPTY;
+        }
+    }
+
+    /**
+     * 本地清单的 SHA-1：`server.json` 优先，其次 `server.json.old`。
+     *
+     * @return 40 位 SHA-1；都没有时为空串
+     */
     private String localManifestSha1() {
-        Path state = options.stateDir.resolve("last-manifest.json");
-        Path fallback = options.baseDir.resolve("server.json");
-        for (Path path : new Path[]{state, fallback}) {
+        for (Path path : new Path[]{options.baseDir.resolve("server.json"),
+                options.baseDir.resolve("server.json.old")}) {
             if (!Files.isRegularFile(path)) {
                 continue;
             }
@@ -783,26 +1008,196 @@ public final class Sync {
         return "";
     }
 
+    private byte[] localManifestBytes() {
+        Path current = options.baseDir.resolve("server.json");
+        if (!Files.isRegularFile(current)) {
+            return null;
+        }
+        try {
+            return Files.readAllBytes(current);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /**
+     * 合并下载源：手动输入的在最前，清单里的在后面。
+     *
+     * 手动写法支持 `基址`（由清单地址推出原基址）与 `原基址=新基址`。
+     *
+     * @param current 本轮清单
+     * @return 去重后的下载源
+     */
+    private List<Manifest.DownloadSource> mergedMirrors(Manifest current) {
+        List<Manifest.DownloadSource> out = new ArrayList<>();
+        for (String value : options.mirrors) {
+            Manifest.DownloadSource source = parseMirror(value);
+            if (source != null && !out.contains(source)) {
+                out.add(source);
+            }
+        }
+        for (Manifest.DownloadSource source : current.sync.downloadSources) {
+            if (!out.contains(source)) {
+                out.add(source);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 解析一条手动下载源：`基址` 或 `原基址=新基址`。
+     *
+     * @param value 写法
+     * @return 下载源；不合法时 null
+     */
+    private static Manifest.DownloadSource parseMirror(String value) {
+        String text = value == null ? "" : value.trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        int eq = text.indexOf('=');
+        String from = eq < 0 ? "" : text.substring(0, eq).trim();
+        String to = eq < 0 ? text : text.substring(eq + 1).trim();
+        if (to.isEmpty()) {
+            return null;
+        }
+        return new Manifest.DownloadSource(slash(from), slash(to));
+    }
+
+    /**
+     * 补尾斜杠。
+     *
+     * @param value 基址
+     * @return 带尾斜杠的基址
+     */
+    private static String slash(String value) {
+        if (value.isEmpty() || value.endsWith("/")) {
+            return value;
+        }
+        return value + "/";
+    }
+
+    /**
+     * 一次清单获取的结果。
+     *
+     * 没有指纹文件；`unchanged` 为 true 表示与本地字节相同，调用方改用本地副本。
+     */
+    private static final class ManifestHit {
+        final String url;
+        final boolean unchanged;
+        final byte[] data;
+        final Manifest manifest;
+        final InfoFile info;
+
+        ManifestHit(String url, boolean unchanged, byte[] data, Manifest manifest, InfoFile info) {
+            this.url = url;
+            this.unchanged = unchanged;
+            this.data = data;
+            this.manifest = manifest;
+            this.info = info;
+        }
+    }
+
+    /** server_info.json：包名、版本、清单 SHA-1；取不到时全为空 */
+    private static final class InfoFile {
+        static final InfoFile EMPTY = new InfoFile("", "", "");
+
+        final String name;
+        final String packVersion;
+        final String sha1;
+
+        InfoFile(String name, String packVersion, String sha1) {
+            this.name = name == null ? "" : name.trim();
+            this.packVersion = packVersion == null ? "" : packVersion.trim();
+            this.sha1 = sha1 == null ? "" : sha1.trim();
+        }
+
+        /**
+         * 解析 server_info.json。
+         *
+         * @param data 文件内容
+         * @return 解析结果；格式不对时 {@link #EMPTY}
+         */
+        static InfoFile parse(byte[] data) {
+            try {
+                Map<String, Object> root = Json.map(Json.parse(data));
+                if (root == null) {
+                    return EMPTY;
+                }
+                return new InfoFile(Json.string(root, "Name"),
+                        Json.string(root, "PackVersion", "Version"),
+                        Json.string(root, "Sha1", "sha1"));
+            } catch (IOException | RuntimeException e) {
+                return EMPTY;
+            }
+        }
+
+        /**
+         * 是否带合法的清单 SHA-1。
+         *
+         * @return 40 位十六进制时 true
+         */
+        boolean hasSha1() {
+            return sha1.matches("[0-9a-fA-F]{40}");
+        }
+    }
+
+    /**
+     * 异常的简短描述。
+     *
+     * @param e 异常
+     * @return 描述文字
+     */
+    private static String reasonOf(Throwable e) {
+        String message = e.getMessage();
+        return message == null || message.trim().isEmpty() ? e.toString() : message.trim();
+    }
+
     /**
      * 清单的包版本，空串按「未标注」显示。
      *
      * @param manifest 清单
      * @return 包版本；未标注时返回占位文字
      */
+    /**
+     * 展示用包名：server_info.json 优先，其次清单里的 Name。
+     *
+     * @param current 清单
+     * @return 包名
+     */
+    private String displayName(Manifest current) {
+        if (!serverInfo.name.isEmpty()) {
+            return serverInfo.name;
+        }
+        return current.name.isEmpty() ? Text.of(Msg.SERVER_INSTANCE) : current.name;
+    }
+
+    /**
+     * 展示用版本：server_info.json 的 PackVersion 优先，其次清单里的 PackVersion。
+     *
+     * @param current 清单
+     * @return 版本文字
+     */
+    private String currentVersion(Manifest current) {
+        if (!serverInfo.packVersion.isEmpty()) {
+            return serverInfo.packVersion;
+        }
+        return packVersionOf(current);
+    }
+
     private static String packVersionOf(Manifest manifest) {
         String version = manifest.packVersion == null ? "" : manifest.packVersion.trim();
         return version.isEmpty() ? Text.of(Msg.NOT_SPECIFIED) : version;
     }
 
     /**
-     * 本地留存的上一份清单：状态目录里的副本优先，其次基础包里的 server.json
+     * 本地留存的清单：`server.json` 优先，升级中途失败只剩 `server.json.old` 时也能用。
      *
      * @return 解析出的旧清单；两份都读不出来时返回 null
      */
     private Manifest loadLocalManifest() {
-        Path state = options.stateDir.resolve("last-manifest.json");
-        Path fallback = options.baseDir.resolve("server.json");
-        for (Path path : new Path[]{state, fallback}) {
+        for (Path path : new Path[]{options.baseDir.resolve("server.json"),
+                options.baseDir.resolve("server.json.old")}) {
             if (!Files.isRegularFile(path)) {
                 continue;
             }
@@ -819,51 +1214,23 @@ public final class Sync {
     }
 
     /**
-     * 取清单旁的同步规则；404 按空规则处理，读不到时本轮不执行删除。
+     * 读本地清单，读不出来时静默返回 null。
      *
-     * @param manifestUrl 清单地址
-     * @return 同步规则；读不到时为空规则
+     * @return 本地清单；没有时 null
      */
-    private SyncRules fetchSyncRules(String manifestUrl) {
-        try {
-            SyncRules loaded = SyncRules.parse(downloader.fetchQuiet(manifestUrl + ".sync.json"));
-            rulesAvailable = true;
-            info(Text.of(Msg.SYNC_RULES_LOADED, loaded.removed.size(), loaded.ignoreCount()));
-            return loaded;
-        } catch (IOException | RuntimeException e) {
-            // 404 = 发布端没有放旁文件，按空规则处理，保留 MML 原生的旧清单删除行为。
-            // 只有网络故障、返回网页、JSON 坏这类「无法确认」的情况才停掉删除。
-            if (isMissingSidecar(e)) {
-                rulesAvailable = true;
-                info(Text.of(Msg.SYNC_RULES_NOT_FOUND));
-                return SyncRules.empty();
+    private Manifest loadLocalManifestQuiet() {
+        for (Path path : new Path[]{options.baseDir.resolve("server.json"),
+                options.baseDir.resolve("server.json.old")}) {
+            if (!Files.isRegularFile(path)) {
+                continue;
             }
-            rulesAvailable = false;
-            String reason = e.getMessage() == null || e.getMessage().trim().isEmpty()
-                    ? e.getClass().getSimpleName() : e.getMessage();
-            info(Text.of(Msg.SYNC_RULES_UNAVAILABLE, reason));
-            info(Text.of(Msg.SIDECAR_UNAVAILABLE_NO_DELETE));
-            return SyncRules.empty();
-        }
-    }
-
-    /**
-     * 旁文件不存在：HTTP 404 或本地文件缺失，按空规则处理；其余错误仍按不可用处理
-     *
-     * @param error 异常
-     * @return 404 或本地文件缺失时返回 true
-     */
-    private static boolean isMissingSidecar(Throwable error) {
-        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-            if (cause instanceof FileNotFoundException) {
-                return true;
-            }
-            String message = cause.getMessage();
-            if (message != null && message.startsWith("HTTP 404")) {
-                return true;
+            try {
+                return Manifest.parse(Files.readAllBytes(path));
+            } catch (IOException ignored) {
+                // 坏清单当作没有：候选只剩实例设置的 URL
             }
         }
-        return false;
+        return null;
     }
 
     /**
@@ -877,7 +1244,10 @@ public final class Sync {
             Fs.resolveSafe(options.gameDir, item.path);
         }
         for (Manifest.ArchiveEntry item : manifest.archives) {
-            Fs.resolveSafe(tempDir, item.file);
+            // 删除条目没有压缩包，只校验要删的路径
+            if (!item.action.isDelete()) {
+                Fs.resolveSafe(tempDir, item.file);
+            }
             Fs.resolveSafe(options.gameDir, item.dir);
         }
         if (manifest.base != null) {
@@ -887,18 +1257,13 @@ public final class Sync {
 
     private void planRemovals(Manifest old, Manifest current, Set<String> files, List<String> dirs,
                               String selfJar) {
-        retiredPaths.clear();
-        // 旁文件没读到：无法确认屏蔽范围，本轮一条都不删（下载照常）
-        if (!rulesAvailable) {
-            return;
-        }
-        Set<String> live = new HashSet<>();
-        for (Manifest.FileEntry item : current.files) {
-            live.add(Fs.pathKey(item.path));
-        }
         // 归档目录内的文件由压缩包负责：条目已从清单移除、但归档未重解压时删了不会补回来
         List<String> archiveDirs = new ArrayList<>();
         for (Manifest.ArchiveEntry item : current.archives) {
+            // 删除条目不是解压内容，不该保护它下面的旧文件
+            if (item.action.isDelete()) {
+                continue;
+            }
             String dir = Fs.pathKey(item.dir);
             if (!dir.isEmpty()) {
                 archiveDirs.add(dir);
@@ -906,55 +1271,7 @@ public final class Sync {
         }
         String selfKey = Fs.pathKey(selfJar);
 
-        // 删除列表与本地同步记录无关：首次同步、跨版本升级都能一次收敛。
-        // 清单里仍存在的路径绝不删（含其 .disabled 副本），避免大小写或禁用后缀造成「刚下载就被删」。
-        int retired = 0;
-        int liveHit = 0;
-        int ignoreHit = 0;
-        int archiveHit = 0;
         Set<String> queued = new HashSet<>();
-        for (String path : rules.removed) {
-            String key = Fs.pathKey(path);
-            if (key.isEmpty()) {
-                info(Text.of(Msg.SYNC_RULES_BAD_PATH, path));
-                continue;
-            }
-            if (live.contains(key) || live.contains(SyncRules.stripDisabledSuffix(key))) {
-                liveHit++;
-                continue;
-            }
-            if (!selfKey.isEmpty() && key.equals(selfKey)) {
-                continue;
-            }
-            if (rules.isIgnored(key)) {
-                ignoreHit++;
-                continue;
-            }
-            if (insideArchive(key, archiveDirs)) {
-                archiveHit++;
-                continue;
-            }
-            Path target = safeRemovalTarget(path);
-            // 清单里那个名字或它的停用副本存在就排进计划；删除时两者一起清掉，
-            // 与 MML 原生删除语义一致。删除列表可以长期挂在发布端。
-            if (target == null || existingVariant(target) == null || !queued.add(key)) {
-                continue;
-            }
-            retiredPaths.add(path);
-            files.add(path);
-            retired++;
-        }
-        info(Text.of(Msg.RETIRED_PLAN_COUNT, retired));
-        if (liveHit > 0) {
-            info(Text.of(Msg.RETIRED_SKIPPED_LIVE, liveHit));
-        }
-        if (ignoreHit > 0) {
-            info(Text.of(Msg.RETIRED_SKIPPED_IGNORE, ignoreHit));
-        }
-        if (archiveHit > 0) {
-            info(Text.of(Msg.RETIRED_SKIPPED_ARCHIVE, archiveHit));
-        }
-
         if (old == null) {
             return;
         }
@@ -982,11 +1299,11 @@ public final class Sync {
             if (replacement != null && replacement.path.equals(item.path)) {
                 continue;
             }
-            if (rules.isIgnored(item.path)) {
+            String key = Fs.pathKey(item.path);
+            if (oncePaths.contains(key)) {
                 protectedCount++;
                 continue;
             }
-            String key = Fs.pathKey(item.path);
             if (key.isEmpty() || key.equals(selfKey)) {
                 continue;
             }
@@ -1030,40 +1347,46 @@ public final class Sync {
     }
 
     /**
-     * 空压缩包删除目录是否执行。
+     * 执行 `Archives` 里的删除条目。
      *
-     * @param dir 归档目标目录
-     * @return 允许删除时返回 true
+     * 与 MML 的 `ServerArchiveAction` 一致：`deletePath` 删整个目录，`deleteFile` 只删
+     * `Path` 指向的那个文件（不连坐 `.disabled` 副本，MML 也不连坐）。
+     *
+     * @param item 清单里的删除条目
+     * @param target 本地目标路径
      */
-    private boolean canRemoveDirectory(String dir) {
-        if (!rulesAvailable) {
-            info(Text.of(Msg.EMPTY_ARCHIVE_SKIPPED_UNAVAILABLE, dir));
-            return false;
+    private void applyArchiveDelete(Manifest.ArchiveEntry item, Path target) throws IOException {
+        if (options.noDelete) {
+            info(Text.of(Msg.NO_DELETE_SKIPPED, 1, 0));
+            return;
         }
-        if (rules.ignoreCount() > 0) {
-            info(Text.of(Msg.EMPTY_ARCHIVE_SKIPPED_IGNORE, dir));
-            return false;
+        if (item.action == Manifest.ArchiveAction.DELETE_PATH) {
+            if (Files.isDirectory(target)) {
+                Fs.deleteToTrash(target);
+                info(Text.of(Msg.ARCHIVE_DELETE_REMOVED_DIR, item.dir));
+            }
+            return;
         }
-        return true;
+        if (Files.isDirectory(target)) {
+            info(Text.of(Msg.SYNC_RULES_BAD_PATH, item.dir));
+            return;
+        }
+        if (Files.isRegularFile(target)) {
+            Fs.deleteToTrash(target);
+            info(Text.of(Msg.ARCHIVE_DELETE_REMOVED_FILE, item.dir));
+        }
     }
 
     /**
-     * `Over=true` 归档解压前清理旧目录：屏蔽规则命中的文件保留，其余删除。
+     * `Over=true` 归档解压前清理旧目录。
+     *
+     * 与 MML 的 Over 覆盖一致：整目录先移入回收站，再解压。
      *
      * @param dir 清单里的目录
      * @param target 本地目录
      */
     private void clearArchiveDirectory(String dir, Path target) throws IOException {
-        // 归档是「整包替换目录」的语义，不属于逐文件删除：这里始终按旧行为清空。
-        // 旁文件可用时保留屏蔽项；不可用时按旧行为整目录清空，兼容其他整合包的 zip 用法。
-        if (!rulesAvailable || rules.ignoreCount() == 0) {
-            Fs.deleteDirectory(target);
-            return;
-        }
-        int kept = Fs.deleteDirectory(target, options.gameDir, key -> rules.isIgnored(key));
-        if (kept > 0) {
-            info(Text.of(Msg.ARCHIVE_KEPT_PROTECTED, dir, kept));
-        }
+        Fs.deleteToTrash(target);
     }
 
     /**
@@ -1095,14 +1418,7 @@ public final class Sync {
      * @throws IOException 删除失败时
      */
     private void applyRemovals(Set<String> files, List<String> dirs) throws IOException {
-        if (!rulesAvailable) {
-            return;
-        }
         for (String path : files) {
-            // 兜底：任何删除入口都不得越过屏蔽规则
-            if (rules.isIgnored(path)) {
-                continue;
-            }
             Path target = Fs.resolveSafe(options.gameDir, path);
             if (Files.isDirectory(target)) {
                 info(Text.of(Msg.SYNC_RULES_BAD_PATH, path));
@@ -1110,9 +1426,7 @@ public final class Sync {
             }
             // 与 MML 的 delete_with_disabled 一致：原名和 .disabled / .disable 副本一起删
             deleteWithDisabled(target);
-            Msg reason = retiredPaths.contains(path)
-                    ? Msg.REMOVING_RETIRED_FILE : Msg.REMOVING_OLD_FILE_PATH;
-            info(Text.of(reason, path));
+            info(Text.of(Msg.REMOVING_OLD_FILE_PATH, path));
         }
         for (String dir : dirs) {
             Path target = Fs.resolveSafe(options.gameDir, dir);
@@ -1132,10 +1446,9 @@ public final class Sync {
     private List<PlannedFile> changedFiles(Manifest current, String selfJar)
             throws IOException {
         List<PlannedFile> out = new ArrayList<>();
-        int ignored = 0;
         for (Manifest.FileEntry item : current.files) {
-            if (rules.isIgnored(item.path)) {
-                ignored++;
+            if (oncePaths.contains(Fs.pathKey(item.path))) {
+                // 一次更新的条目由旁文件单独下发，不走普通比对
                 continue;
             }
             // 更新器自身在运行中无法被覆盖（Windows 文件锁）：升级走自更新通道
@@ -1153,17 +1466,17 @@ public final class Sync {
                 if (existing != null && Downloader.matches(existing, item.sha1, item.sha256)) {
                     continue;
                 }
-                // 已有文件沿用原名：玩家手动停用的 .disabled 不因为一次更新被悄悄改回启用
-                out.add(new PlannedFile(item, existing == null ? target : existing));
+                // 已有文件沿用原名：玩家手动停用的 .disabled 不因为一次更新被悄悄改回启用；
+                // 本地没有文件时按 MML 的规则装成禁用，除非该条目上次是启用着的
+                out.add(new PlannedFile(item,
+                        optionalInstallPath(item, target, existing,
+                                keptEnabled.contains(item.identity()))));
                 continue;
             }
             if (existing != null && Downloader.matches(existing, item.sha1, item.sha256)) {
                 continue;
             }
             out.add(new PlannedFile(item, target));
-        }
-        if (ignored > 0) {
-            info(Text.of(Msg.IGNORE_SKIPPED_DOWNLOAD, ignored));
         }
         return out;
     }
@@ -1367,19 +1680,23 @@ public final class Sync {
         }
         Set<String> skipped = new HashSet<>();
         for (Manifest.ArchiveEntry item : current.archives) {
+            // 删除条目没有压缩包可省：每轮都要确认目标已经不在了
+            if (item.action.isDelete()) {
+                continue;
+            }
             if (archiveUnchanged(oldArchives.get(item.file), item)) {
                 skipped.add(item.dir);
             }
         }
         Set<String> cleared = new HashSet<>(removedDirs);
         for (Manifest.ArchiveEntry item : current.archives) {
-            if (!skipped.contains(item.dir) && item.deleteOld) {
+            if (!item.action.isDelete() && !skipped.contains(item.dir) && item.deleteOld) {
                 cleared.add(item.dir);
             }
         }
         List<ArchivePlan> out = new ArrayList<>();
         for (Manifest.ArchiveEntry item : current.archives) {
-            boolean skip = skipped.contains(item.dir);
+            boolean skip = !item.action.isDelete() && skipped.contains(item.dir);
             if (skip) {
                 for (String ancestor : cleared) {
                     if (Fs.under(item.dir, ancestor)) {
@@ -1401,6 +1718,10 @@ public final class Sync {
      * @return 哈希一致且目录已存在时 true
      */
     private boolean archiveUnchanged(Manifest.ArchiveEntry old, Manifest.ArchiveEntry current) {
+        // 删除条目没有压缩包，不能按「内容没变」跳过
+        if (current.action.isDelete()) {
+            return false;
+        }
         if (old == null || !old.dir.equals(current.dir) || old.deleteOld != current.deleteOld) {
             return false;
         }
@@ -1421,25 +1742,22 @@ public final class Sync {
                            List<String> removedDirs) {
         info(Text.of(Msg.PLAN_MANIFEST,
                 current.name.isEmpty() ? Text.of(Msg.UNNAMED) : current.name, current.packVersion));
-        info(Text.of(Msg.PLAN_RETIRED_FILES, retiredPaths.size()));
-        for (String path : retiredPaths) {
+        info(Text.of(Msg.PLAN_REMOVE_FILES, removedFiles.size()));
+        for (String path : removedFiles) {
             info("  - " + path);
-        }
-        int otherRemovals = 0;
-        for (String path : removedFiles) {
-            if (!retiredPaths.contains(path)) {
-                otherRemovals++;
-            }
-        }
-        info(Text.of(Msg.PLAN_REMOVE_FILES, otherRemovals));
-        for (String path : removedFiles) {
-            if (!retiredPaths.contains(path)) {
-                info("  - " + path);
-            }
         }
         info(Text.of(Msg.PLAN_REMOVE_DIRS, removedDirs.size()));
         for (String dir : removedDirs) {
             info("  - " + dir);
+        }
+        int archiveDeletes = 0;
+        for (Manifest.ArchiveEntry item : current.archives) {
+            if (item.action.isDelete()) {
+                archiveDeletes++;
+            }
+        }
+        if (archiveDeletes > 0) {
+            info(Text.of(Msg.PLAN_ARCHIVE_DELETE, archiveDeletes));
         }
         info(Text.of(Msg.PLAN_CHECK_FILES, current.files.size(), current.archives.size()));
         if (current.base != null && (old == null || old.base == null)) {
@@ -1448,22 +1766,149 @@ public final class Sync {
     }
 
     /**
-     * 把清单原文原子写入状态目录。
+     * 算出本轮要应用的一次更新文件。
+     *
+     * 一次更新的条目被发布端移出了主清单，改为写在旁文件的 UpdateOnce 里，
+     * 因此普通下载计划看不到它们，必须在这里单独组装。两类情况直接放行：
+     * 规则与本轮清单对不上（旁文件记的指纹不同，通常是镜像滞后）、
+     * 记录文件读不出来（无法确认哪些轮次已经做过）。
+     *
+     * @param current 本轮清单，用来核对旁文件的清单指纹
+     * @param data 本轮实际收到的清单原始字节
+     */
+    private void prepareUpdateOnce(Manifest current, Manifest old) {
+        pendingOnce.clear();
+        oncePaths.clear();
+        if (current.sync.updateOnce.isEmpty()) {
+            return;
+        }
+        // 这些路径不在主清单里，先记下来：旧清单差异删除不能碰它们
+        for (Manifest.UpdateOnceRule rule : current.sync.updateOnce) {
+            String key = Fs.pathKey(rule.file);
+            if (!key.isEmpty()) {
+                oncePaths.add(key);
+            }
+        }
+        int applied = 0;
+        for (Manifest.UpdateOnceRule rule : current.sync.updateOnce) {
+            String key = Fs.pathKey(rule.file);
+            // 轮次没有提高（旧清单里已经记着同一路径的同一轮）就跳过；不依赖额外的状态文件
+            if (key.isEmpty() || !rule.enabled || rule.generation <= appliedGeneration(old, rule.file)) {
+                continue;
+            }
+            Path target;
+            try {
+                target = Fs.resolveSafe(options.gameDir, rule.file);
+            } catch (IOException | RuntimeException e) {
+                info(Text.of(Msg.SYNC_RULES_BAD_PATH, rule.file));
+                continue;
+            }
+            Path existing = existingVariant(target);
+            if (existing != null && Downloader.matches(existing, rule.sha1, rule.sha256)) {
+                // 内容已经是这一轮的了：不重复下载，下一轮旧清单会变成本轮清单，轮次自然推进
+                info(Text.of(Msg.UPDATE_ONCE_ALREADY, rule.file, rule.generation));
+                continue;
+            }
+            Manifest.FileEntry item = new Manifest.FileEntry(rule.file, "", "", rule.url,
+                    rule.sha1, rule.sha256, false, rule.optional, "");
+            pendingOnce.add(new PendingOnce(rule, item, onceTarget(rule, target, existing), key));
+            applied++;
+        }
+        if (applied > 0) {
+            info(Text.of(Msg.UPDATE_ONCE_PENDING, applied));
+        }
+    }
+
+    /**
+     * 旧清单里该路径已完成的最高轮次；没有记录时返回 0。
+     *
+     * @param old 旧清单，没有时 null
+     * @param path 清单相对路径
+     * @return 已完成轮次
+     */
+    private static int appliedGeneration(Manifest old, String path) {
+        if (old == null) {
+            return 0;
+        }
+        String key = Fs.pathKey(path);
+        int best = 0;
+        for (Manifest.UpdateOnceRule row : old.sync.updateOnce) {
+            if (key.equals(Fs.pathKey(row.file))) {
+                best = Math.max(best, row.generation);
+            }
+        }
+        return best;
+    }
+
+    /**
+     * 一次更新条目该落到哪个文件名：启用名还是 `.disabled`。
+     *
+     * 自选的一次更新条目不在主清单里，弹窗不会列它，所以 {@code selections} 通常没有记录。
+     * 剩下两种依据：玩家在本轮弹窗里改过选择就用它；本地已有停用副本说明玩家停用过，
+     * 此时必须写进停用副本，否则会同时留下启用与停用两份同样的文件。
+     *
+     * @param rule 规则
+     * @param target 清单里的目标路径
+     * @param existing 本地已有文件（含禁用副本）
+     * @return 实际落盘路径
+     */
+    private Path onceTarget(Manifest.UpdateOnceRule rule, Path target, Path existing) {
+        if (!rule.optional) {
+            return target;
+        }
+        Boolean chosen = selections.get(rule.file);
+        boolean enabled = chosen != null ? chosen : existing == null || !isDisabled(existing);
+        return enabled ? target : withSuffix(target, DISABLED_SUFFIX);
+    }
+
+    /**
+     * 玩家确认勾选后重新定位一次更新条目的落盘名。
+     *
+     * 弹窗是异步的，{@link #prepareUpdateOnce} 执行时选择可能还是上次记录的值；
+     * 这里按最终选择再算一遍，避免玩家刚取消勾选却仍然装成启用。
+     */
+    private void retargetPendingOnce() {
+        for (PendingOnce once : pendingOnce) {
+            try {
+                Path target = Fs.resolveSafe(options.gameDir, once.rule.file);
+                once.target = onceTarget(once.rule, target, existingVariant(target));
+            } catch (IOException | RuntimeException e) {
+                // 路径不合法时保留原计划：下载阶段同样会再校验一次
+            }
+        }
+    }
+
+
+
+    /**
+     * 把清单写到实例根：新清单进 `server.json`，上一份留成 `server.json.old`。
+     *
+     * 只在同步成功、所有文件落盘之后才写：中途失败时两份都不动，等于自然回滚。
+     * `.old` 是下一轮「有哪些文件被删、一次更新做到第几轮」的对比依据，必须保留。
      *
      * @param data 清单原文
-     * @throws IOException 写失败时
      */
-    private void saveState(byte[] data) throws IOException {
-        Files.createDirectories(options.stateDir);
-        Path target = options.stateDir.resolve("last-manifest.json");
-        Path temp = options.stateDir.resolve("last-manifest.json.tmp");
-        Files.write(temp, data);
+    private void saveInstanceManifest(byte[] data) {
+        Path target = options.baseDir.resolve("server.json");
+        Path previous = options.baseDir.resolve("server.json.old");
+        Path temp = options.baseDir.resolve("server.json.tmp");
         try {
-            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            Files.createDirectories(options.baseDir);
+            if (Files.isRegularFile(target)) {
+                Files.copy(target, previous, StandardCopyOption.REPLACE_EXISTING);
+            }
+            Files.write(temp, data);
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            Files.deleteIfExists(temp);
+            info(Text.of(Msg.INSTANCE_MANIFEST_SAVED, target));
+        } catch (IOException e) {
+            info(Text.of(Msg.INSTANCE_MANIFEST_UNWRITABLE, target, reasonOf(e)));
         }
-        Files.deleteIfExists(temp);
     }
 
     /**
@@ -1531,7 +1976,11 @@ public final class Sync {
                     String url = task.entry == null
                             ? task.url
                             : downloader.resolveFile(task.entry);
-                    downloader.download(url, task.target, task.sha1, task.sha256);
+                    if (task.chunk == null) {
+                        downloader.download(url, task.target, task.sha1, task.sha256);
+                    } else {
+                        downloader.download(task.chunk, url, task.target, task.sha1, task.sha256);
+                    }
                     progress(finished.incrementAndGet(), total,
                             task.target.getFileName().toString());
                     return null;
@@ -1561,15 +2010,7 @@ public final class Sync {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            // 被取消的下载来不及走自己的清理（线程被打断、进程可能马上退出），这里兜底删一遍
-            for (DownloadTask task : tasks) {
-                try {
-                    Files.deleteIfExists(task.target.resolveSibling(
-                            task.target.getFileName().toString() + ".part"));
-                } catch (IOException ignored) {
-                    // 删不掉只是留个临时文件，下次同步会覆盖
-                }
-            }
+            // 半截文件保留：下次启动按 Range 续传；校验不过的会在下载器里自己删掉
         }
         return finished.get();
     }
@@ -1585,6 +2026,22 @@ public final class Sync {
         }
     }
 
+/** 本轮要应用的一个一次更新文件 */
+    private static final class PendingOnce {
+        final Manifest.UpdateOnceRule rule;
+        final Manifest.FileEntry item;
+        final String key;
+        /** 落盘位置；玩家确认勾选后可能被重算 */
+        Path target;
+
+        PendingOnce(Manifest.UpdateOnceRule rule, Manifest.FileEntry item, Path target, String key) {
+            this.rule = rule;
+            this.item = item;
+            this.target = target;
+            this.key = key;
+        }
+    }
+
 /** 一个待下载条目 */
     private static final class DownloadTask {
         /// 直接可用的地址；为空时用 `entry` 解析平台地址
@@ -1597,13 +2054,17 @@ public final class Sync {
         final String sha256;
         /// 清单里的文件条目；基础包与配置包为 null
         final Manifest.FileEntry entry;
+        /// 分片描述；没有索引或索引里没这一条时为 null，按整件下载
+        final ChunkIndex.Entry chunk;
 
-        DownloadTask(String url, Path target, String sha1, String sha256, Manifest.FileEntry entry) {
+        DownloadTask(String url, Path target, String sha1, String sha256, Manifest.FileEntry entry,
+                     ChunkIndex.Entry chunk) {
             this.url = url;
             this.target = target;
             this.sha1 = sha1;
             this.sha256 = sha256;
             this.entry = entry;
+            this.chunk = chunk;
         }
     }
 

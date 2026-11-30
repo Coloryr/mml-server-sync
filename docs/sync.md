@@ -1,23 +1,38 @@
 # 同步规则
 
-只读取 MML 生成的 `server.json`（`Files` / `Archives` / `Base`），同步游戏目录；
-不兼容 HMCL `server-manifest.json` 或其他清单格式。
+只读取 MML 生成的 `server.json`（`Files` / `Archives` / `Base` /
+`Sync`），同步游戏目录；不兼容 HMCL `server-manifest.json` 或其他清单格式。
 
-## 清单指纹
+## 清单获取
 
-发布目录里有 `server.json.sha1` 时，先取它和本地清单比 SHA-1：
+协议里没有单独的指纹文件；先取同目录的 `server_info.json`（几 KB）：
 
-- 一致 → 跳过整份下载；
-- 没有这个文件、取不到、内容不是 40 位哈希，或本地还没有清单 → 照旧下载 `server.json`。
+- `server_info.json` 的 `Sha1` 与本地 `server.json` 一致 → 不下载清单，按「未变」处理；
+- 取不到、没有 `Sha1` 或与本地不一致 → 下载整份清单（gzip），字节相同也按「未变」处理；
+- `--force` 跳过上述判断，强制下载并比对。
 
-指纹只比**字节**：清单内容改过就要重下一次。`--force` 不看指纹。
-比对对象是**解压后**的清单字节，也就是 `last-manifest.json` 里存的原文。
+清单源依次尝试，第一个取得到的胜出。
+
+## 清单源与下载源
+
+候选清单源 = 本地 `server.json`（或 `.old`）里的 `Sources` + 实例设置的 URL。
+清单里自带的源会随清单保存在本地，主源挂掉时照样能用。
+
+```json
+"Sources": ["https://主站/server.json", "https://备用/server.json"],
+"DownloadSources": [{ "From": "https://主站/desktop/", "To": "https://镜像/desktop/" }]
+```
+
+- `Sources`：顺序即优先级；404、返回网页、解析失败、超时都换下一个；
+- `DownloadSources`：文件候选 = 各源映射后的地址 + 清单原地址（永远最后）；
+  某个源连续 6 个文件失败 → 本轮放弃它；
+- 两者都可以用命令行 / JVM 属性 / 环境变量手动追加（`--source`、`--mirror`），
+  手动输入排在清单里的前面，优先级更高。
 
 ## 版本
 
-不再把 `PackVersion` 当作跳过条件。`server.json.sha1` 变了就按新清单同步，和 MML
-启动时的行为一致；发布端改了清单内容但忘记递增 `PackVersion` 时也能收敛。
-`PackVersion` 仍用于显示与日志。
+清单里不再有 `Name` / `PackVersion`：包名与版本取自同目录的 `server_info.json`。
+同步触发只看清单是否变化，不看版本号。
 
 ## 文件比对
 
@@ -27,116 +42,105 @@
 - 本地一致 → 跳过。
 
 禁用后缀也算「已安装」：`.disabled`（以及旧版 `.disable`）会被当作同一份文件按内容比对，
-不会因为文件名变了就重新下载、把玩家停用的模组或资源包装回启用。
+不会因为文件名变了就重新下载。
 
-## 可选模组
+## 自选模组
 
-清单里带 `Optional` 的条目按这次的选择决定是否下载：勾选 → 下载/更新；不勾选 →
-本次跳过，本地旧文件（启用或 `.disabled`）原样保留。勾选不会主动改变启用/禁用状态，
-详见 [optional-mods.md](optional-mods.md)。
+带 `Optional` 的条目按本次选择决定是否下载：勾选 → 下载/更新；不勾选 → 本次跳过，
+本地旧文件原样保留。落盘名见 [optional-mods.md](optional-mods.md)。
 
 ## 删除
 
 旧清单有、当前清单没有的受管文件会删除：
 
-- 删除原名，以及同名的 `.disabled` / `.disable` 副本（与 MML 的
-  `delete_with_disabled` 一致）；
-- 同一项目编号换了路径时，删除旧路径；这次没勾选的自选模组除外；
-- 配置压缩包条目从清单移除时**不会**删除已解压目录（避免误删玩家的 config）；
-- 清单之外的用户文件不动。`--no-delete` 可只跳过删除步骤。
+- 删除原名及 `.disabled` / `.disable` 副本；
+- 同一项目编号换了路径时删除旧路径；这次没勾选的自选模组除外；
+- 配置压缩包条目从清单移除时**不会**删除已解压目录；
+- 清单之外的用户文件不动；`--no-delete` 可只跳过删除。
 
-命中旁文件 `Ignore` 规则的路径不删；发布端 `Removed` 列表另见下一节。
-旁文件读取失败（网络故障、返回网页、JSON 损坏等）时本节列出的删除**全部不执行**，
-下载照常；旁文件不存在时按空规则处理（见下一节）。
-
-## 同步规则旁文件（更新器扩展）
-
-> 这组规则是更新器扩展，不是 MML 的功能；MML 发布包没有它时按空规则处理。
-> 长期方案优先使用 `Archives` 压缩包同步，逐文件模式再按需使用本扩展。
->
-> MML 只生成 `server.json`（以及 `.sha1`），不会生成这个旁文件；它不属于 MML
-> 的清单设计，需要发布端手动额外放置，且只有本更新器会读取。
-
-发布端可在清单同目录手动放 `server.json.sync.json`，客户端按
-`<清单 URL>.sync.json` 读取：
-
-```json
-{
-  "Removed": ["mods/old.jar"],
-  "Ignore": ["options.txt", "shaderpacks/", "mods/*自选*"]
-}
-```
-
-- `Removed`：历史废弃路径。与本地是否保存过旧清单无关，首次同步与跨版本升级都能清理；
-  当前清单里仍存在的路径（含其 `.disabled` 副本）、更新器自身 jar、归档目录内的路径、
-  目录与通配写法、越界路径一律不删，文件不存在时静默跳过。路径比较统一分隔符与大小写，
-  `./mods/a.jar` 与 `mods//a.jar` 视为 `mods/a.jar`。
-- `Ignore`：屏蔽规则（目录前缀 / 通配 / 精确，忽略大小写）。命中的文件不下载、
-  不覆盖、自选模组也不更新它，且不被 `Removed` 或旧清单差异删除；`.disabled` 变体
-  按原路径判断。只有 `*` 与 `?` 是通配符，方括号按字面处理。
-- 旁文件不存在（404 / 本地文件缺失）时按**空规则**处理：保留原来的旧清单差异删除，
-  与 MML 原生一致。返回网页、JSON 损坏或网络故障等「无法确认」的情况才**不执行任何
-  删除**（下载照常），日志会提示「同步规则旁文件不可用」。
-- 只在真正执行同步时读取；清单指纹命中时不读取。发布端修改旁文件必须同时改动
-  `server.json`（让 `.sha1` 变化），否则指纹命中会跳过整次同步。
-
-`server.json` 本身不增加字段，MML 启动器的 `server.json.sha1` 快速通道保持有效。
+整目录删除（空包墓碑、`Over=true` 覆盖、旧目录差异删除）走系统回收站。
 
 ## 配置压缩包
 
-配置目录的四种同步方式（压缩包整包 / 压缩包本目录 / 逐文件整目录 / 逐文件本目录）
-见 [differences.md](differences.md#配置目录的四种同步方式)。
-
-- 只支持 zip；按目标目录深度从浅到深解压。
-- `Over=true` 先清理旧目录再解压（仅在压缩包仍在清单里时生效）：清理时保留
-  命中 `Ignore` 的文件，解压时也跳过这些条目，归档因此无法覆盖屏蔽项。
-- **空压缩包（0 个条目）+ `Over=true` = 显式删除该目录**：发布端要删旧目录时发一个
-  空 zip 当「墓碑包」，客户端删完不会留下空目录。**存在屏蔽规则或旁文件读取失败时
-  不执行**——整目录删除无法保证屏蔽项不动，这类实例应改用逐文件通道清理。
-- 把条目从清单删掉**不会**删除已解压目录；要清理旧目录用上面的墓碑包，或手动删除。
+- 支持 zip / jar、tar、tar.gz / tgz；按目标目录深度从浅到深解压；
+- `Archives` 的 `Action`：`extract`（缺省）下载解压；
+  `deletePath` 删整个目录、`deleteFile` 删单个文件，都不下载、每轮都执行；
+- `Over=true` 先清理旧目录再解压；
+- 空压缩包 + `Over=true` = 显式删除该目录（墓碑包）；
 - 同名、同目录、同哈希且目标目录还在时可以跳过。
-- 归档是「整包替换目录」的语义，**不受旁文件是否可用的影响**：旁文件读不到时照旧清空
-  目录再解压，保证其他整合包的 zip 用法不变；读得到且 `Ignore` 非空时才保留屏蔽项。
 
 ## 基础包
 
-只在第一次同步（状态里没有 `Base`）时下载并解压到 `baseDir`；之后即使清单里仍有
-`Base` 也不会重复下载。
+只在第一次同步（旧清单没有 `Base`）时下载并解压到 `baseDir`；
+MML 的 `server.json` / `game.json` / `icon.png` 等元数据不会被基础包覆盖。
 
-MML 的 `server_instance_ids.json`、`server.json`、`game.json`、`icon.png` 等元数据
-不会被基础包覆盖；基础包里有这些文件会直接报错。
+## 大文件分片
+
+分片索引写在清单顶层的 `Chunks` 里（不再有 `server.json.chunks.json`）：
+
+```json
+"Chunks": {
+  "Version": 1,
+  "WholeFileSources": ["bulk.example.com"],
+  "Files": { "mods/big.jar": { "Size": 10346326, "Sha256": "…", "ChunkSize": 8388608, "Parts": [ … ] } }
+}
+```
+
+- 片地址 = 候选发布根 + `chunks/<整件 SHA-256>/<片大小>/000001.part`；
+- 逐片校验长度与 SHA-256，拼完校验整件才原子替换；
+- `Version` 不认识 → 整段忽略；单条不合法 → 只让该文件整件下载；
+- 候选分片全失败 → 清单原地址整件下载。
+
+## 一次更新
+
+规则写在清单顶层的 `UpdateOnce` 里（不再有 `server.json.sync.json`）：
+
+```json
+"UpdateOnce": [
+  { "File": "config/once.cfg", "Generation": 2, "Enabled": true,
+    "Url": "https://…/files/config/once.cfg", "Sha1": "…" }
+]
+```
+
+- 轮次判定不需要状态文件：旧清单（本地 `server.json`）里同一路径的
+  `Generation` ≥ 当前轮次就跳过；
+- 成功同步后本地清单换成本轮清单，轮次自然推进，不会重复下发；
+- 玩家删除文件但轮次没提高 → 不补；提高轮次 → 重新下发；
+- 这些路径不在 `Files` 里，不参与普通比对、自选改名与删除。
 
 ## 状态文件
 
 默认状态目录 `<game-dir>/.mml-server-sync`：
 
 ```text
-last-manifest.json    上次同步的清单原文（指纹比对、旧清单读取）
-optional-state.txt    自选模组的下载选择记录（1=更新，0=跳过）
-optional-prompt.txt   自选模组「每次启动弹窗」开关（suppress=1）
+optional-state.txt    自选模组选择记录
+optional-prompt.txt   「以后不再显示」标记
 mml-server-sync.log   同步日志
-tmp/                  配置包 / 基础包的下载中转
+tmp/                  配置包 / 基础包下载中转
 ```
 
-第一次运行时如果状态不存在，会尝试用实例根目录的 `server.json` 作为旧清单；之后只读写
-状态文件，不会改 MML 的 `server.json`。
+实例根只保留两份清单：
+
+```text
+server.json       当前清单
+server.json.old   上一份清单（差异对比、一次更新轮次、手动回滚）
+```
+
+`server.json.old` 在每次写新清单前由旧的 `server.json` 复制而来；同步失败时两份都不动。
+不再有 `last-manifest.json`、`last-manifest-source.txt`、`failed-sources.txt`、
+`update-once-state.json`。
 
 ## 下载与落盘
 
-- 单个文件下载到目标同目录的 `<文件名>.part`，边下边算 SHA-1 / SHA-256；
-  哈希对上才 `Files.move(..., ATOMIC_MOVE)` 覆盖目标，失败时退化为普通 move。
-- 下载失败或取消时删掉 `.part`，**目标文件保持旧版本**，不会出现半截文件；
-  进程被强杀时残留的 `.part` 会在下次下载前清掉。
-- 没有断点续传：中断后下次整份重下。
-- 清单类请求默认请求 gzip（服务端支持时 8 MB → 约 1 MB），并按 `Content-Encoding` 解压；
-  文件下载不请求压缩，避免进度百分比与哈希失真（服务端强行压缩时仍会正确解压）。
-- 配置压缩包与基础包先下到 `tmp/` 再解压。**解压不是原子操作**：中途断掉会留下部分目录，
-  下次启动重新下载、重新解压。
+- 单文件先写 `<目标>.part`，边下边算 SHA-1 / SHA-256，校验通过后原子替换；
+- 支持断点续传：失败或取消保留 `.part`，下次带 `Range` 续下；
+  服务端不支持 Range（回 200）时整份重下，回 416 时作废重来；
+- 清单类请求默认请求 gzip；文件下载不请求压缩；
+- 配置压缩包与基础包先下到 `tmp/` 再解压；解压不是原子操作。
 
 ## 已知边界
 
-- 不会安装 Java、加载器或游戏本体，只更新实例文件。
-- 不会执行 MML 的模组依赖检查、在线信息回写、实例设置回写。
-- 只支持 zip；配置包是 tar.gz / 7z 时需要自行转换或扩展 `Fs.extractZip`。
-- CurseForge 条目没带 URL 且没有 API Key 时依赖 CDN 命名规则，可能个别文件失败。
-- 自定义条目（清单里没有项目编号）的身份按路径算，见 [optional-mods.md](optional-mods.md#已知限制)。
+- 不会安装 Java、加载器或游戏本体；
+- 不回写实例版本 / 加载器，也不维护在线信息与 `mml-link`；
+- 压缩包支持 zip / tar / tar.gz，不支持 tar.xz / 7z；
+- 没有 `server.json.sha1`：每次启动都会下载清单。

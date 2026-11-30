@@ -15,6 +15,8 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.security.CodeSource;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -38,6 +40,8 @@ public final class Updater {
             "https://www.coloryr.com/mml-server-sync/index.json";
     /** 索引文件名：给目录地址时自动补上 */
     private static final String INDEX_FILE = "index.json";
+    /** jar 同目录的索引配置文件：一行一个地址，# 开头为注释，取第一条有效行 */
+    public static final String INDEX_CONFIG_FILE = "mml-server-sync-index.txt";
     /** 自定义更新地址的 JVM 属性 / 环境变量；旧写法仍然认 */
     public static final String URL_PROPERTY = "mml.serverSync.updateUrl";
     public static final String LEGACY_URL_PROPERTY = "mml.serverSync.updateIndex";
@@ -93,6 +97,10 @@ public final class Updater {
         if (jar == null) {
             Log.info(Text.of(Msg.NOT_RUNNING_FROM_A_JAR_SKIPPING_SELF_UPDATE));
             return;
+        }
+        // 显式地址为空时先看 jar 同目录的配置文件，最后才用默认索引
+        if (indexText == null || indexText.trim().isEmpty()) {
+            indexText = configIndex();
         }
         String index = indexAddress(indexText);
         byte[] body;
@@ -162,7 +170,83 @@ public final class Updater {
             return env.trim();
         }
         env = System.getenv(LEGACY_URL_ENV);
-        return env == null ? "" : env.trim();
+        if (env != null && !env.trim().isEmpty()) {
+            return env.trim();
+        }
+        return configIndex();
+    }
+
+    /**
+     * 读 jar 同目录的索引配置文件。
+     *
+     * 找不到、读不了、内容为空都返回空串，由调用方回落到 {@link #DEFAULT_INDEX}。
+     * 只取第一条非空、非注释行，方便玩家直接手写或由整合包随包覆盖。
+     *
+     * @return 配置文件里的索引地址；未配置时是空串
+     */
+    private static String configIndex() {
+        for (Path dir : configDirs()) {
+            Path file = dir.resolve(INDEX_CONFIG_FILE);
+            if (!Files.isRegularFile(file)) {
+                continue;
+            }
+            try {
+                for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                    String value = line.trim();
+                    if (value.isEmpty() || value.startsWith("#")) {
+                        continue;
+                    }
+                    Log.info(Text.of(Msg.UPDATE_INDEX_FROM_FILE, file, value));
+                    return value;
+                }
+            } catch (IOException e) {
+                Log.info(Text.of(Msg.UPDATE_INDEX_FILE_UNREADABLE, file,
+                        Log.describe(e)));
+            }
+        }
+        return "";
+    }
+
+    /**
+     * 配置文件可能所在的目录，按优先级排列。
+     *
+     * 入口捕获的原始 jar 同目录最可靠；从 update/ 包运行时再补它的上级目录；
+     * 最后兜底用工作目录，覆盖其它启动方式。
+     *
+     * @return 待查目录列表
+     */
+    public static List<Path> configDirs() {
+        List<Path> out = new ArrayList<>();
+        try {
+            Path original = originalJarPath();
+            if (original != null) {
+                Path parent = original.toAbsolutePath().normalize().getParent();
+                if (parent != null) {
+                    out.add(parent);
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // 系统属性里的路径不合法时跳过这一项
+        }
+        Path running = jarPath();
+        if (running != null) {
+            Path parent = running.toAbsolutePath().normalize().getParent();
+            if (parent != null) {
+                out.add(parent);
+                if (UPDATE_DIR.equalsIgnoreCase(String.valueOf(parent.getFileName()))
+                        && parent.getParent() != null) {
+                    out.add(parent.getParent());
+                }
+            }
+        }
+        out.add(Paths.get(System.getProperty("user.dir", ".")).toAbsolutePath().normalize());
+        List<Path> unique = new ArrayList<>();
+        for (Path dir : out) {
+            if (dir != null && !unique.contains(dir)) {
+                unique.add(dir);
+            }
+        }
+        return unique;
     }
 
     /**
