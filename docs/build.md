@@ -46,7 +46,7 @@ Premain-Class: com.coloryr.mml.serversync.Agent
 
 ```text
 build/release/index.json
-build/release/mml-server-sync-1.10.0.jar
+build/release/mml-server-sync-1.11.0.jar
 ```
 
 - `version` / `url` 取 `build.gradle` 的版本号，jar 名固定为 `mml-server-sync-<version>.jar`；
@@ -80,8 +80,8 @@ build/release/mml-server-sync-1.10.0.jar
 
 ```json
 {
-  "version": "1.10.0",
-  "url": "mml-server-sync-1.10.0.jar",
+  "version": "1.11.0",
+  "url": "mml-server-sync-1.11.0.jar",
   "sha1": "可选的 SHA1，填了就校验",
   "sha256": "可选的 SHA256，填了就校验",
   "notes": "可选，只写进日志"

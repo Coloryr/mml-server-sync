@@ -98,7 +98,8 @@ MML 的 `server.json` / `game.json` / `icon.png` 等元数据不会被基础包�
 ```json
 "UpdateOnce": [
   { "File": "config/once.cfg", "Generation": 2, "Enabled": true,
-    "Url": "https://…/files/config/once.cfg", "Sha1": "…" }
+    "Url": "https://…/files/config/once.cfg", "Sha1": "…" },
+  { "File": "config/old.cfg", "Generation": 1, "Enabled": true, "Action": "delete" }
 ]
 ```
 
@@ -106,6 +107,10 @@ MML 的 `server.json` / `game.json` / `icon.png` 等元数据不会被基础包�
   `Generation` ≥ 当前轮次就跳过；
 - 成功同步后本地清单换成本轮清单，轮次自然推进，不会重复下发；
 - 玩家删除文件但轮次没提高 → 不补；提高轮次 → 重新下发；
+- `Action` 缺省是 `add`（下载并写入）；`delete` 只带 `File` / `Generation`，
+  轮次到了把客户端上的文件（含 `.disabled` / `.disable` 副本）删掉，不下载，
+  也不需要 `Url` 与哈希；
+- 删除条目的路径如果还在 `Files` 里就跳过，交给普通同步处理；
 - 这些路径不在 `Files` 里，不参与普通比对、自选改名与删除。
 
 ## 状态文件

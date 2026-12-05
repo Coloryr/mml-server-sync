@@ -75,6 +75,8 @@ public final class Sync {
     private final Set<String> oncePaths = new HashSet<>();
     /** 本轮要应用的一次更新文件；这些条目已被移出主清单，下载任务由它们单独组装 */
     private final List<PendingOnce> pendingOnce = new ArrayList<>();
+    /** 本轮要应用的一次更新删除条目：只把客户端上的文件删掉，不下载 */
+    private final List<Manifest.UpdateOnceRule> pendingOnceDeletes = new ArrayList<>();
     /**
      * 上次同步时处于启用状态的自选模组身份（项目编号，缺编号时是路径）。
      *
@@ -222,14 +224,21 @@ public final class Sync {
             if (!pendingOnce.isEmpty()) {
                 info(Text.of(Msg.PLAN_UPDATE_ONCE, pendingOnce.size()));
             }
+            if (!pendingOnceDeletes.isEmpty()) {
+                info(Text.of(Msg.PLAN_UPDATE_ONCE_DELETE, pendingOnceDeletes.size()));
+            }
             return Text.of(Msg.PLAN_ONLY_NO_FILES_CHANGED);
         }
         Cancels.check();
         ui.stage(Text.of(Msg.CLEANING_OLD_FILES));
         if (!options.noDelete) {
             applyRemovals(removedFiles, removedDirs);
+            applyUpdateOnceDeletes();
         } else {
             info(Text.of(Msg.NO_DELETE_SKIPPED, removedFiles.size(), removedDirs.size()));
+            if (!pendingOnceDeletes.isEmpty()) {
+                info(Text.of(Msg.NO_DELETE_SKIPPED_ONCE, pendingOnceDeletes.size()));
+            }
         }
 
         // 下载计划必须用最终勾选：弹窗是异步打开的，先在这里等玩家确认，
@@ -1411,6 +1420,31 @@ public final class Sync {
     }
 
     /**
+     * 执行一次更新的删除条目。
+     *
+     * 轮次由本地旧清单判断，这里只按计划动手；文件本来就不存在时跳过。
+     */
+    private void applyUpdateOnceDeletes() throws IOException {
+        for (Manifest.UpdateOnceRule rule : pendingOnceDeletes) {
+            Cancels.check();
+            Path target;
+            try {
+                target = Fs.resolveSafe(options.gameDir, rule.file);
+            } catch (IOException | RuntimeException e) {
+                info(Text.of(Msg.SYNC_RULES_BAD_PATH, rule.file));
+                continue;
+            }
+            // 规则只针对文件：目录或本来就没有时跳过，避免误删目录或整次同步失败
+            if (existingVariant(target) == null || Files.isDirectory(target)) {
+                info(Text.of(Msg.UPDATE_ONCE_DELETE_MISSING, rule.file));
+                continue;
+            }
+            deleteWithDisabled(target);
+            info(Text.of(Msg.UPDATE_ONCE_DELETED, rule.file, rule.generation));
+        }
+    }
+
+    /**
      * 执行删除计划。
      *
      * @param files 待删文件
@@ -1778,6 +1812,7 @@ public final class Sync {
      */
     private void prepareUpdateOnce(Manifest current, Manifest old) {
         pendingOnce.clear();
+        pendingOnceDeletes.clear();
         oncePaths.clear();
         if (current.sync.updateOnce.isEmpty()) {
             return;
@@ -1790,10 +1825,21 @@ public final class Sync {
             }
         }
         int applied = 0;
+        int deletes = 0;
         for (Manifest.UpdateOnceRule rule : current.sync.updateOnce) {
             String key = Fs.pathKey(rule.file);
             // 轮次没有提高（旧清单里已经记着同一路径的同一轮）就跳过；不依赖额外的状态文件
             if (key.isEmpty() || !rule.enabled || rule.generation <= appliedGeneration(old, rule.file)) {
+                continue;
+            }
+            // 删除条目：轮次到了就把客户端上的文件删掉，不下载
+            if (rule.action.isDelete()) {
+                if (inMainList(current, rule.file)) {
+                    info(Text.of(Msg.UPDATE_ONCE_DELETE_IN_MAIN_LIST, rule.file));
+                    continue;
+                }
+                pendingOnceDeletes.add(rule);
+                deletes++;
                 continue;
             }
             Path target;
@@ -1817,6 +1863,28 @@ public final class Sync {
         if (applied > 0) {
             info(Text.of(Msg.UPDATE_ONCE_PENDING, applied));
         }
+        if (deletes > 0) {
+            info(Text.of(Msg.UPDATE_ONCE_DELETE_PENDING, deletes));
+        }
+    }
+
+    /**
+     * 该路径是否还在主清单里。
+     *
+     * 删除条目只用于不在主清单的文件，否则会和普通同步互相覆盖。
+     *
+     * @param manifest 清单
+     * @param path 清单相对路径
+     * @return 在主清单里时 true
+     */
+    private static boolean inMainList(Manifest manifest, String path) {
+        String key = Fs.pathKey(path);
+        for (Manifest.FileEntry item : manifest.files) {
+            if (key.equals(Fs.pathKey(item.path))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

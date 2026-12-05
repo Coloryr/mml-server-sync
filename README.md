@@ -5,7 +5,7 @@ MML 服务器实例（整合包）的独立更新器：读取 MML 生成的 `ser
 启动器使用，也支持 FCL / PojavLauncher 等安卓启动器；不兼容 HMCL
 `server-manifest.json` 或其他清单格式。
 
-当前版本 **1.10.0**，更新记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **1.11.0**，更新记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 与 MML 的关系
 

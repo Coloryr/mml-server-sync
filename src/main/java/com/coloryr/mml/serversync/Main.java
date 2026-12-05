@@ -7,7 +7,7 @@ import com.coloryr.mml.serversync.update.Updater;
 /** 独立服务器实例更新器入口。 */
 public final class Main {
     /** 工具版本号，启动日志、--version 与自更新比较都用它 */
-    public static final String VERSION = "1.10.0";
+    public static final String VERSION = "1.11.0";
 
     private Main() {}
 

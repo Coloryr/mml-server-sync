@@ -400,21 +400,58 @@ public final class Manifest {
         }
     }
 
+    /** 一次更新条目的动作 */
+    public enum OnceAction {
+        /** 下载并写入文件；清单没有 Action 时按它处理 */
+        ADD,
+        /** 把客户端上的这个文件删掉，不下载 */
+        DELETE;
+
+        /**
+         * 解析动作名称；空串按添加处理。
+         *
+         * @param value 清单里的 Action
+         * @return 动作；不认识时 null，调用方丢弃这条规则
+         */
+        static OnceAction of(String value) {
+            String text = value == null ? "" : value.trim();
+            if (text.isEmpty() || "add".equalsIgnoreCase(text)) {
+                return ADD;
+            }
+            if ("delete".equalsIgnoreCase(text)) {
+                return DELETE;
+            }
+            return null;
+        }
+
+        /**
+         * 是否删除条目。
+         *
+         * @return 删除时 true
+         */
+        public boolean isDelete() {
+            return this == DELETE;
+        }
+    }
+
     /** 一条一次更新规则 */
     public static final class UpdateOnceRule {
         public final String file;
         public final int generation;
         public final boolean enabled;
+        /** 动作：添加文件或删除文件 */
+        public final OnceAction action;
         public final String url;
         public final String sha1;
         public final String sha256;
         public final boolean optional;
 
-        UpdateOnceRule(String file, int generation, boolean enabled, String url, String sha1,
-                       String sha256, boolean optional) {
+        UpdateOnceRule(String file, int generation, boolean enabled, OnceAction action, String url,
+                       String sha1, String sha256, boolean optional) {
             this.file = file == null ? "" : file.trim();
             this.generation = generation;
             this.enabled = enabled;
+            this.action = action == null ? OnceAction.ADD : action;
             this.url = url == null ? "" : url.trim();
             this.sha1 = sha1 == null ? "" : sha1.trim();
             this.sha256 = sha256 == null ? "" : sha256.trim();
@@ -437,14 +474,19 @@ public final class Manifest {
             if (flag != null && !(flag instanceof Boolean)) {
                 return null;
             }
+            OnceAction action = OnceAction.of(Json.string(item, "Action", "action"));
+            if (action == null) {
+                return null;
+            }
             String url = Json.string(item, "Url", "url").trim();
             String sha1 = Json.string(item, "Sha1", "sha1").trim();
             String sha256 = Json.string(item, "Sha256", "sha256").trim();
-            if (url.isEmpty() || (sha1.isEmpty() && sha256.isEmpty())) {
+            // 删除条目只带路径与轮次，不下载也不校验哈希
+            if (!action.isDelete() && (url.isEmpty() || (sha1.isEmpty() && sha256.isEmpty()))) {
                 return null;
             }
             return new UpdateOnceRule(file, (int) generation,
-                    flag == null || (Boolean) flag, url, sha1, sha256,
+                    flag == null || (Boolean) flag, action, url, sha1, sha256,
                     Json.bool(item, "Optional"));
         }
     }
