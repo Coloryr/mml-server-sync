@@ -29,17 +29,20 @@ public final class Manifest {
     public final List<FileEntry> files;
     public final List<ArchiveEntry> archives;
     public final BaseEntry base;
+    /** 外链基础压缩包地址；M²L 专有，本同步器不处理 */
+    public final String baseArchive;
     /** 同步扩展段；清单没有时为空实现 */
     public final SyncInfo sync;
 
     private Manifest(String name, String version, String packVersion, List<FileEntry> files,
-                     List<ArchiveEntry> archives, BaseEntry base, SyncInfo sync) {
+                     List<ArchiveEntry> archives, BaseEntry base, String baseArchive, SyncInfo sync) {
         this.name = name;
         this.version = version;
         this.packVersion = packVersion;
         this.files = Collections.unmodifiableList(files);
         this.archives = Collections.unmodifiableList(archives);
         this.base = base;
+        this.baseArchive = baseArchive == null ? "" : baseArchive.trim();
         this.sync = sync;
     }
 
@@ -107,7 +110,8 @@ public final class Manifest {
         }
         SyncInfo sync = SyncInfo.parse(root, files);
         return new Manifest(Json.string(root, "Name"), Json.string(root, "Version"),
-                Json.string(root, "PackVersion"), files, archives, base, sync);
+                Json.string(root, "PackVersion"), files, archives, base,
+                Json.string(root, "BaseArchive"), sync);
     }
 
     /**
@@ -445,9 +449,16 @@ public final class Manifest {
         public final String sha1;
         public final String sha256;
         public final boolean optional;
+        /** 条目是压缩包：下载后解压到 path */
+        public final boolean archive;
+        /** 压缩包的解压目标目录，相对游戏目录 */
+        public final String path;
+        /** 解压前先删掉目标目录 */
+        public final boolean over;
 
         UpdateOnceRule(String file, int generation, boolean enabled, OnceAction action, String url,
-                       String sha1, String sha256, boolean optional) {
+                       String sha1, String sha256, boolean optional, boolean archive, String path,
+                       boolean over) {
             this.file = file == null ? "" : file.trim();
             this.generation = generation;
             this.enabled = enabled;
@@ -456,6 +467,9 @@ public final class Manifest {
             this.sha1 = sha1 == null ? "" : sha1.trim();
             this.sha256 = sha256 == null ? "" : sha256.trim();
             this.optional = optional;
+            this.archive = archive;
+            this.path = path == null ? "" : path.trim();
+            this.over = over;
         }
 
         static UpdateOnceRule parse(Map<String, Object> item) {
@@ -481,13 +495,20 @@ public final class Manifest {
             String url = Json.string(item, "Url", "url").trim();
             String sha1 = Json.string(item, "Sha1", "sha1").trim();
             String sha256 = Json.string(item, "Sha256", "sha256").trim();
-            // 删除条目只带路径与轮次，不下载也不校验哈希
+            boolean archive = Json.bool(item, "Archive");
+            String path = Json.string(item, "Path", "path").trim();
+            boolean over = Json.bool(item, "Over");
+            // 删除条目只带路径；校验哈希可选，填了客户端只在内容匹配时删除
             if (!action.isDelete() && (url.isEmpty() || (sha1.isEmpty() && sha256.isEmpty()))) {
+                return null;
+            }
+            // 压缩包条目必须有解压目标目录
+            if (!action.isDelete() && archive && path.isEmpty()) {
                 return null;
             }
             return new UpdateOnceRule(file, (int) generation,
                     flag == null || (Boolean) flag, action, url, sha1, sha256,
-                    Json.bool(item, "Optional"));
+                    Json.bool(item, "Optional"), archive, path, over);
         }
     }
 

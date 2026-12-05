@@ -44,7 +44,7 @@
 禁用后缀也算「已安装」：`.disabled`（以及旧版 `.disable`）会被当作同一份文件按内容比对，
 不会因为文件名变了就重新下载。
 
-## 自选模组
+## 自选文件
 
 带 `Optional` 的条目按本次选择决定是否下载：勾选 → 下载/更新；不勾选 → 本次跳过，
 本地旧文件原样保留。落盘名见 [optional-mods.md](optional-mods.md)。
@@ -54,7 +54,7 @@
 旧清单有、当前清单没有的受管文件会删除：
 
 - 删除原名及 `.disabled` / `.disable` 副本；
-- 同一项目编号换了路径时删除旧路径；这次没勾选的自选模组除外；
+- 同一项目编号换了路径时删除旧路径；这次没勾选的自选文件除外；
 - 配置压缩包条目从清单移除时**不会**删除已解压目录；
 - 清单之外的用户文件不动；`--no-delete` 可只跳过删除。
 
@@ -73,6 +73,9 @@
 
 只在第一次同步（旧清单没有 `Base`）时下载并解压到 `baseDir`；
 MML 的 `server.json` / `game.json` / `icon.png` 等元数据不会被基础包覆盖。
+
+清单带 `BaseArchive`（外链基础压缩包）时本同步器不处理，只记一条日志：
+那份压缩包只有 M²L 的在线导入会下载并建实例，MMC / HMCL 玩家需要发布方改用 `base.zip`。
 
 ## 大文件分片
 
@@ -109,7 +112,11 @@ MML 的 `server.json` / `game.json` / `icon.png` 等元数据不会被基础包�
 - 玩家删除文件但轮次没提高 → 不补；提高轮次 → 重新下发；
 - `Action` 缺省是 `add`（下载并写入）；`delete` 只带 `File` / `Generation`，
   轮次到了把客户端上的文件（含 `.disabled` / `.disable` 副本）删掉，不下载，
-  也不需要 `Url` 与哈希；
+  也不需要 `Url`；
+- `delete` 可以再带 `Sha1` / `Sha256`：填了就只删内容匹配的那一份，对不上保留本地文件
+  并记一条日志；两个都留空时按路径直接删；
+- `Archive: true` 的添加条目不落成文件：下载到临时文件后按 `Path` 解压到游戏目录；
+  `Over: true` 时先移走目标目录再解压，压缩包本身不会留在实例里；
 - 删除条目的路径如果还在 `Files` 里就跳过，交给普通同步处理；
 - 这些路径不在 `Files` 里，不参与普通比对、自选改名与删除。
 
@@ -118,7 +125,7 @@ MML 的 `server.json` / `game.json` / `icon.png` 等元数据不会被基础包�
 默认状态目录 `<game-dir>/.mml-server-sync`：
 
 ```text
-optional-state.txt    自选模组选择记录
+optional-state.txt    自选文件选择记录
 optional-prompt.txt   「以后不再显示」标记
 mml-server-sync.log   同步日志
 tmp/                  配置包 / 基础包下载中转

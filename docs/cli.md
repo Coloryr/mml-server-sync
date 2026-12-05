@@ -38,12 +38,12 @@ java -jar mml-server-sync.jar -m ./server.json -g ./Instance/game --base-dir ./I
 | `--quiet` | 少输出 |
 | `--log` | 日志文件；默认 `<state-dir>/mml-server-sync.log` |
 | `--threads` | 同时下载的文件数，1–64；默认 16 |
-| `--skip` | 这次不下载/更新的自选模组，清单相对路径；可重复或逗号分隔 |
+| `--skip` | 这次不下载/更新的自选文件，清单相对路径；可重复或逗号分隔 |
 | `--skip-file` | 从文件读要跳过的路径，UTF-8，一行一个，`#` 开头忽略 |
 | `--no-gui` / `--gui` | 关 / 开进度窗口（默认开，headless 自动关） |
 | `--ask-on-failure` | 更新失败时弹窗询问：重试 / 跳过本次更新 / 关闭游戏（Agent 在图形界面可用时默认开启） |
 | `--ui-scale` | 界面缩放倍数，仅支持 `--ui-scale=2.5` 写法；桌面默认 1.0，移动启动器自动放大 |
-| `--no-ask` | 不弹自选模组勾选窗（无记录时跳过，不下载） |
+| `--no-ask` | 不弹自选文件勾选窗（无记录时跳过，不下载） |
 | `--no-update` / `--update` | 关 / 开自更新（默认开） |
 | `--update-url, -u` | 自更新地址：`index.json` 或它所在的目录（自动补 `index.json`）；也认本地路径；默认项目主页的 `index.json` |
 | `--update-index` | 旧写法，等同 `--update-url` |
@@ -90,15 +90,15 @@ Linux / macOS：
 java -jar mml-server-sync.jar -m "https://example.com/server.json" -g ".minecraft" || exit 1
 ```
 
-## 跳过部分自选模组
+## 跳过部分自选文件
 
 ```text
 --skip=mods/a.jar,mods/b.jar      # 可重复
 --skip-file skip.txt              # UTF-8，一行一个，# 开头忽略
 ```
 
-给了 `--skip` 时自动弹窗不再出现，但进度窗的「自选模组」按钮仍然可用。
-未列出的自选模组按状态文件里的选择处理。详见 [optional-mods.md](optional-mods.md)。
+给了 `--skip` 时自动弹窗不再出现，但进度窗的「自选文件」按钮仍然可用。
+未列出的自选文件按状态文件里的选择处理。详见 [optional-mods.md](optional-mods.md)。
 
 ## 多清单源与下载源
 
@@ -148,4 +148,4 @@ java -jar mml-server-sync.jar -m https://example.com/server.json -g .minecraft -
 ```
 
 `--dry-run` 会打印：清单名 / 版本、将删除的文件与目录、需要检查的文件数、本次新增或
-内容变化的可选模组及其更新 / 跳过计划。它不会下载、删除、解压，也不会写状态文件。
+内容变化的可选文件及其更新 / 跳过计划。它不会下载、删除、解压，也不会写状态文件。

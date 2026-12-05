@@ -75,6 +75,8 @@ public final class Sync {
     private final Set<String> oncePaths = new HashSet<>();
     /** 本轮要应用的一次更新文件；这些条目已被移出主清单，下载任务由它们单独组装 */
     private final List<PendingOnce> pendingOnce = new ArrayList<>();
+    /** 一次更新里的压缩包：下到临时文件，后面统一解压 */
+    private final List<PendingOnceArchive> pendingOnceArchives = new ArrayList<>();
     /** 本轮要应用的一次更新删除条目：只把客户端上的文件删掉，不下载 */
     private final List<Manifest.UpdateOnceRule> pendingOnceDeletes = new ArrayList<>();
     /**
@@ -258,8 +260,9 @@ public final class Sync {
                 archiveCount++;
             }
         }
-        int total = files.size() + pendingOnce.size() + archiveCount + (needBase ? 1 : 0);
-        info(Text.of(Msg.NEED_TO_HANDLE_ITEMS, total, files.size() + pendingOnce.size(),
+        int onceFiles = pendingOnce.size() + pendingOnceArchives.size();
+        int total = files.size() + onceFiles + archiveCount + (needBase ? 1 : 0);
+        info(Text.of(Msg.NEED_TO_HANDLE_ITEMS, total, files.size() + onceFiles,
                 archiveCount, needBase ? 1 : 0));
         // 下载一步、解压一步，进度条按两步走
         ui.total(total + archiveCount + (needBase ? 1 : 0));
@@ -283,6 +286,10 @@ public final class Sync {
         for (PendingOnce once : pendingOnce) {
             tasks.add(new DownloadTask(null, once.target, once.rule.sha1, once.rule.sha256,
                     once.item, null));
+        }
+        for (PendingOnceArchive once : pendingOnceArchives) {
+            tasks.add(new DownloadTask(once.rule.url, once.temp, once.rule.sha1, once.rule.sha256,
+                    null, null));
         }
 
         List<ArchivePlan> downloaded = new ArrayList<>();
@@ -342,6 +349,18 @@ public final class Sync {
             }
             Files.deleteIfExists(plan.temp);
             ui.step(++done, plan.item.dir);
+        }
+
+        // 一次更新的压缩包：Over 先移走旧目录，再解压到 Path
+        for (PendingOnceArchive once : pendingOnceArchives) {
+            Cancels.check();
+            if (once.rule.over) {
+                Fs.deleteToTrash(once.target);
+            }
+            Fs.extractArchive(once.temp, once.target, false, null);
+            info(Text.of(Msg.EXTRACTING_ONCE_ARCHIVE, once.rule.path));
+            Files.deleteIfExists(once.temp);
+            ui.step(++done, once.rule.path);
         }
 
         Cancels.check();
@@ -1435,9 +1454,17 @@ public final class Sync {
                 continue;
             }
             // 规则只针对文件：目录或本来就没有时跳过，避免误删目录或整次同步失败
-            if (existingVariant(target) == null || Files.isDirectory(target)) {
+            Path existing = existingVariant(target);
+            if (existing == null || Files.isDirectory(target)) {
                 info(Text.of(Msg.UPDATE_ONCE_DELETE_MISSING, rule.file));
                 continue;
+            }
+            // 发布端填了校验哈希时只删内容对得上的那一份，玩家改过的文件保持原样
+            if (!rule.sha1.isEmpty() || !rule.sha256.isEmpty()) {
+                if (!Downloader.matches(existing, rule.sha1, rule.sha256)) {
+                    info(Text.of(Msg.UPDATE_ONCE_DELETE_HASH_MISMATCH, rule.file));
+                    continue;
+                }
             }
             deleteWithDisabled(target);
             info(Text.of(Msg.UPDATE_ONCE_DELETED, rule.file, rule.generation));
@@ -1797,6 +1824,10 @@ public final class Sync {
         if (current.base != null && (old == null || old.base == null)) {
             info(Text.of(Msg.PLAN_BASE, current.base.file));
         }
+        // 外链基础压缩包只有 M²L 的在线导入会处理，这里说明一句免得以为漏同步
+        if (current.base == null && !current.baseArchive.isEmpty()) {
+            info(Text.of(Msg.BASE_ARCHIVE_NOT_SUPPORTED));
+        }
     }
 
     /**
@@ -1813,6 +1844,7 @@ public final class Sync {
     private void prepareUpdateOnce(Manifest current, Manifest old) {
         pendingOnce.clear();
         pendingOnceDeletes.clear();
+        pendingOnceArchives.clear();
         oncePaths.clear();
         if (current.sync.updateOnce.isEmpty()) {
             return;
@@ -1840,6 +1872,19 @@ public final class Sync {
                 }
                 pendingOnceDeletes.add(rule);
                 deletes++;
+                continue;
+            }
+            if (rule.archive) {
+                Path dir;
+                try {
+                    dir = Fs.resolveSafe(options.gameDir, rule.path);
+                } catch (IOException | RuntimeException e) {
+                    info(Text.of(Msg.SYNC_RULES_BAD_PATH, rule.path));
+                    continue;
+                }
+                Path temp = tempDir.resolve("once-" + pendingOnceArchives.size() + "-" + safeName(rule.file));
+                pendingOnceArchives.add(new PendingOnceArchive(rule, temp, dir));
+                applied++;
                 continue;
             }
             Path target;
@@ -2090,6 +2135,19 @@ public final class Sync {
 
         PlannedFile(Manifest.FileEntry item, Path target) {
             this.item = item;
+            this.target = target;
+        }
+    }
+
+/** 本轮要解压的一个一次更新压缩包 */
+    private static final class PendingOnceArchive {
+        final Manifest.UpdateOnceRule rule;
+        final Path temp;
+        final Path target;
+
+        PendingOnceArchive(Manifest.UpdateOnceRule rule, Path temp, Path target) {
+            this.rule = rule;
+            this.temp = temp;
             this.target = target;
         }
     }
